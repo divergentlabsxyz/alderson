@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import struct
 import threading
 import time
 import zlib
@@ -85,6 +86,10 @@ class AldersonConfig:
     allowlisted_entities: list[str] = field(default_factory=list)
     entity_page_threshold: float | None = None
     inline_threshold: float | None = None
+    inline_neural_block_threshold: float | None = None
+    inline_neural_solo_threshold: float | None = None
+    prefilter_concordance_threshold: float | None = None
+    enable_neural_auto_block: bool = True
     stage_prob_thr: float = 0.45
     load_snapshot_path: str | None = None
     enable_rate_normalization: bool = True
@@ -223,6 +228,70 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+class _Stage1PrefilterPy:
+    """Pure-NumPy bit-exact parity loader for `stage1_prefilter.bin` (131 KB FP16 FNV-1a linear cascade)."""
+
+    _FNV_OFFSET = 2166136261
+    _FNV_PRIME = 16777619
+
+    def __init__(self, path: Path, override_safe_thr: float | None = None) -> None:
+        raw = path.read_bytes()
+        if len(raw) < 16 or raw[:4] != b"ALPF":
+            raise ValueError(f"Invalid stage1_prefilter header in {path}")
+        dim, bias, file_thr = struct.unpack("<Iff", raw[4:16])
+        if len(raw) != 16 + dim * 2:
+            raise ValueError(f"stage1_prefilter size mismatch in {path}")
+        self.dim = int(dim)
+        self.mask = self.dim - 1
+        self.bias = float(bias)
+        self.safe_threshold = float(override_safe_thr) if override_safe_thr is not None else float(file_thr)
+        self.weights = np.frombuffer(raw[16:], dtype=np.float16).astype(np.float32)
+
+    def score_canon(self, canon: str) -> float:
+        b = canon.lower().encode("utf-8", errors="ignore")[:1024]
+        n = len(b)
+        counts: dict[int, float] = {}
+        mask = self.mask
+        fnv_off = self._FNV_OFFSET
+        fnv_p = self._FNV_PRIME
+
+        for ng in (3, 4, 5):
+            if n < ng:
+                continue
+            for i in range(n - ng + 1):
+                h = ((fnv_off ^ ng) * fnv_p) & 0xFFFFFFFF
+                for j in range(i, i + ng):
+                    h = ((h ^ b[j]) * fnv_p) & 0xFFFFFFFF
+                idx = h & mask
+                sign = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+                counts[idx] = counts.get(idx, 0.0) + sign
+
+        start = -1
+        for i in range(n + 1):
+            is_tok = i < n and (48 <= b[i] <= 57 or 97 <= b[i] <= 122 or b[i] in (95, 45, 46, 47))
+            if is_tok and start == -1:
+                start = i
+            elif not is_tok and start != -1:
+                if 2 <= (i - start) <= 48:
+                    h = ((fnv_off ^ 1) * fnv_p) & 0xFFFFFFFF
+                    for j in range(start, i):
+                        h = ((h ^ b[j]) * fnv_p) & 0xFFFFFFFF
+                    idx = h & mask
+                    sign = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+                    counts[idx] = counts.get(idx, 0.0) + 1.5 * sign
+                start = -1
+
+        if not counts:
+            return self.bias
+        dot = 0.0
+        norm_sq = 0.0
+        w = self.weights
+        for idx, val in counts.items():
+            dot += val * float(w[idx])
+            norm_sq += val * val
+        return float(self.bias + dot / math.sqrt(norm_sq)) if norm_sq > 1e-16 else self.bias
+
+
 class AldersonEngine:
     """Zero-PyTorch ONNX Runtime inference engine."""
 
@@ -266,6 +335,25 @@ class AldersonEngine:
         self.fixed_buckets = sorted(int(b) for b in self.manifest.get("fixed_buckets", [64, 128, 256]))
         self.default_threshold = float(self.manifest.get("default_threshold", -1.5))
         self.inline_threshold = float(self.manifest.get("inline_threshold", -0.063))
+        raw_nb = self.manifest.get("inline_neural_block_threshold")
+        self.inline_neural_block_threshold: float | None = float(raw_nb) if raw_nb is not None else None
+        raw_solo = self.manifest.get("inline_neural_solo_threshold")
+        self.inline_neural_solo_threshold: float | None = float(raw_solo) if raw_solo is not None else None
+        raw_pfc = self.manifest.get("prefilter_concordance_threshold")
+        self.prefilter_concordance_threshold: float | None = float(raw_pfc) if raw_pfc is not None else None
+        self.prefilter: _Stage1PrefilterPy | None = None
+        pf_name = self.manifest.get("stage1_prefilter")
+        if pf_name:
+            pf_path = self.bundle_dir / str(pf_name)
+            if pf_path.exists():
+                if verify_sha256:
+                    exp_pf = self.manifest.get("sha256", {}).get(str(pf_name))
+                    if exp_pf and _sha256_file(pf_path) != exp_pf:
+                        raise ValueError(f"SHA-256 integrity mismatch for {pf_path}")
+                raw_pfs = self.manifest.get("prefilter_safe_threshold")
+                self.prefilter = _Stage1PrefilterPy(
+                    pf_path, override_safe_thr=float(raw_pfs) if raw_pfs is not None else None
+                )
 
         self.tokenizer = Tokenizer.from_file(str(self.tokenizer_path))
         self.tokenizer.enable_truncation(max_length=self.max_length)
@@ -293,10 +381,11 @@ class AldersonEngine:
                 return b
         return self.max_length
 
-    def encode_texts(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    def encode_texts(self, texts: list[str], max_tokens: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        cap = min(int(max_tokens), self.max_length) if max_tokens is not None else self.max_length
         encs = self.tokenizer.encode_batch(texts)
-        max_len = max((len(e.ids) for e in encs), default=1)
-        bucket = self._pick_bucket(max_len)
+        max_len = max((min(len(e.ids), cap) for e in encs), default=1)
+        bucket = min(self._pick_bucket(max_len), cap)
         B = len(encs)
         ids = np.full((B, bucket), self.pad_id, dtype=np.int64)
         mask = np.zeros((B, bucket), dtype=np.int64)
@@ -305,6 +394,8 @@ class AldersonEngine:
             if n > 0:
                 ids[i, :n] = e.ids[:n]
                 mask[i, :n] = e.attention_mask[:n]
+                if len(e.ids) > bucket and n > 1:
+                    ids[i, n - 1] = e.ids[-1]
         u, zb = self.enc_sess.run(None, {"input_ids": ids, "attention_mask": mask})
         return np.asarray(u, dtype=np.float32), np.asarray(zb, dtype=np.float32).reshape(-1)
 
@@ -535,6 +626,12 @@ class AldersonSidecar:
             cfg.entity_page_threshold = float(self.engine.default_threshold)
         if cfg.inline_threshold is None:
             cfg.inline_threshold = float(self.engine.inline_threshold)
+        if cfg.inline_neural_block_threshold is None:
+            cfg.inline_neural_block_threshold = self.engine.inline_neural_block_threshold
+        if cfg.inline_neural_solo_threshold is None:
+            cfg.inline_neural_solo_threshold = self.engine.inline_neural_solo_threshold
+        if cfg.prefilter_concordance_threshold is None:
+            cfg.prefilter_concordance_threshold = self.engine.prefilter_concordance_threshold
 
         self._lock = threading.RLock()
         self._tenants: OrderedDict[str, _TenantRuntimeState] = OrderedDict()
@@ -795,14 +892,43 @@ class AldersonSidecar:
             and t_ctx.baseline_tracker.recent_denied_1m(meta.entity_id, meta.ts) >= 10
         )
 
+        if (
+            self.cfg.enable_neural_auto_block
+            and self.cfg.inline_neural_block_threshold is not None
+            and surface == "http_waf"
+            and not is_benign_sql_prose
+            and not is_readonly_automation
+        ):
+            nb_thr = float(self.cfg.inline_neural_block_threshold)
+            if self.cfg.inline_neural_solo_threshold is not None and self.engine.prefilter is not None:
+                solo_thr = float(self.cfg.inline_neural_solo_threshold)
+                pf_scale = max(
+                    0.5,
+                    2.0 if self.cfg.prefilter_concordance_threshold is None else float(self.cfg.prefilter_concordance_threshold),
+                )
+                slope = max(0.20, min(0.80, (solo_thr - nb_thr) / pf_scale))
+                pf_s = self.engine.prefilter.score_canon(canon)
+                if pf_s >= 0.0:
+                    neural_auto_block = (base_score >= nb_thr + thr_off) and (
+                        (base_score + slope * min(2.5, max(0.0, pf_s))) >= solo_thr + thr_off
+                    )
+                else:
+                    neural_auto_block = (pf_s >= -1.5) and (base_score >= solo_thr + 1.1 + thr_off)
+            else:
+                neural_auto_block = base_score >= nb_thr + thr_off
+        else:
+            neural_auto_block = False
+
         if risk_dec.tier == AlertTier.ALLOWLISTED:
             tier = AlertTier.ALLOWLISTED
         elif in_shadow:
             tier = AlertTier.WATCH
         elif sql_in_prose and not syntax_hit:
             tier = AlertTier.ALLOW
-        elif syntax_hit:
+        elif syntax_hit or neural_auto_block:
             tier = AlertTier.AUTO_BLOCK
+            if not syntax_hit and not syntax_evidence:
+                syntax_evidence = f"neural:high_conf(z={base_score:.2f})"
         elif (
             dist_fanin_alert
             or is_cloud_audit_tamper
@@ -944,7 +1070,8 @@ class AldersonSidecar:
                     uniq_texts.append(c)
                 scatter[i] = uid
 
-            u_uniq, zb_uniq = self.engine.encode_texts(uniq_texts)
+            http_cap = 96 if all(s == "http_waf" for s in surfaces) else None
+            u_uniq, zb_uniq = self.engine.encode_texts(uniq_texts, max_tokens=http_cap)
             u_all = u_uniq[scatter]
             zb_all = zb_uniq[scatter]
             f_all = np.stack(f_list, axis=0)

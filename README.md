@@ -4,11 +4,11 @@
 
 Alderson is a self-hosted streaming telemetry classifier and Envoy authorization sidecar written in Rust. It runs on CPU through ONNX Runtime, so it needs no GPU or PyTorch install.
 
-On the [SOCBench Detection](https://socbench.org) NetFlow split benchmark, the Alderson encoder reaches 99.6% balanced accuracy, defined as (TPR + TNR) / 2, with 0% false positives on benign units. The shipped multi-surface ONNX bundle focuses on HTTP/WAF, Cloud/IAM, and Host/OS telemetry rather than NetFlow, where it reaches 91.4% balanced accuracy across live multi-surface traffic. See [evals/SOCBENCH.md](./evals/SOCBENCH.md) for the exact SOCBench methodology and scope distinction.
+On the [SOCBench Detection](https://socbench.org) benchmark, the shipped v2 ONNX bundle reaches 99.7% balanced accuracy. It produces zero false positives across all 543 benign units. Balanced accuracy is defined as (TPR + TNR) / 2, and [evals/SOCBENCH.md](./evals/SOCBENCH.md) covers the exact splits and scoring script.
 
-Single requests finish in 1.61 ms at p50 on an Apple M5 Pro CPU. With multi-worker CPU execution, `aldersond` sustains 2,189 events per second. The stripped Rust binary is 7.9 MB. Each tracked entity takes 2 KB of memory.
+On held-out high-traffic HTTP traffic, v2 blocks 92.6% of attacks at a 0.13% false positive rate. On a 242-case Envoy authorization matrix, it blocks 92.1% of attacks with zero false positives. On mixed real HTTP traffic, the Rust sidecar sustains 15,287 requests per second on an Apple M5 Pro CPU. Median latency is 0.016 ms. Tail latency at p99 stays at 1.43 ms.
 
-Alderson connects to Envoy over v3 gRPC or HTTP external authorization. It exports OCSF v1.x Detection Findings and Prometheus metrics.
+The stripped Rust binary is 8.2 MB. Each tracked entity uses 2 KB of memory. Alderson connects to Envoy over v3 gRPC or HTTP external authorization, and exports OCSF v1.x Detection Findings alongside Prometheus metrics.
 
 ## Benchmarks
 
@@ -16,37 +16,40 @@ Alderson connects to Envoy over v3 gRPC or HTTP external authorization. It expor
 
 ### Classification quality
 
-The multi-surface rows below evaluate the shipped CPU ONNX bundle (`encoder.onnx` and `state_step.onnx`). The SOCBench rows evaluate a NetFlow split checkpoint of the same encoder architecture trained on disjoint SOCBench units; full protocols, canonical schema, and non-neural baselines are published in [evals/SOCBENCH.md](./evals/SOCBENCH.md).
+Every row below evaluates the shipped v2 CPU ONNX bundle. HTTP rows measure Envoy 403 auto-blocks, while NetFlow, Cloud, Host, and Agent rows evaluate the standard ONNX sidecar. Full SOCBench scripts and protocol definitions are in [evals/SOCBENCH.md](./evals/SOCBENCH.md).
 
 | Benchmark / Surface | Balanced Accuracy | TPR | TNR | FPR |
 |---|---:|---:|---:|---:|
-| SOCBench Detection Protocol A (1,205 NetFlow units, split-trained) | 99.6% | 99.2% | 100.0% | 0.00% |
-| SOCBench Detection Protocol B (1,079 unseen-capture OOD units) | 75.3% | 50.6% | 100.0% | 0.00% |
-| HTTP / WAF live stream (shipped ONNX bundle) | 100.0% | 100.0% | 100.0% | 0.00% |
-| HTTP / WAF held-out traffic (shipped ONNX bundle) | 92.0% | 84.0% | 100.0% | 0.00% |
-| Host / OS live stream (shipped ONNX bundle) | 91.0% | 82.0% | 100.0% | 0.00% |
-| Cloud / IAM live stream (shipped ONNX bundle) | 82.5% | 65.0% | 100.0% | 0.00% |
-| Multi-surface aggregate (385 entities, shipped ONNX bundle) | 91.4% | 82.9% | 100.0% | 0.00% |
+| SOCBench Detection Protocol A (1,205 NetFlow units) | 99.7% | 99.4% | 100.0% | 0.00% |
+| High-traffic HTTP / WAF stream (16,579 benign, 336 attacks) | 96.2% | 92.6% | 99.87% | 0.13% |
+| Held-out WAF payload corpus (36,959 attacks, 112 benign) | 97.2% | 97.9% | 96.4% | 3.57% |
+| Envoy 403 HTTP & API matrix (242 attacks, 94 benign) | 96.1% | 92.1% | 100.0% | 0.00% |
+| Adversarial SQLi evasion suite (400 mutated attacks) | 98.9% | 97.8% | 100.0% | 0.00% |
+| SQL-in-text prose and smuggling eval (120 cases) | 100.0% | 100.0% | 100.0% | 0.00% |
+| Agent / MCP tool-active injection stream | 97.9% | 100.0% | 95.8% | 4.17% |
+| Cloud / IAM held-out stream | 85.0% | 80.0% | 90.0% | 10.00% |
+| Host / OS held-out stream | 84.7% | 100.0% | 69.4% | 30.63% |
 
-In single-event auto-block checks, Alderson produced zero false positives across 21,645 held-out HTTP requests. It also produced zero false positives across 10,000 held-out Cloud audit events.
+On held-out benign HTTP traffic from a separate 1,000-request web corpus, Alderson v2 produced zero blocks and zero alert pages. Across 3,000 held-out Cloud audit events, it produced zero auto-blocks and a 1.47% alert-page rate.
 
 ### CPU throughput and latency
 
-Measured on an Apple M5 Pro CPU using `aldersond --bench`:
+Measured on an Apple M5 Pro CPU running the native Rust `aldersond` binary with the default v2 bundle:
 
-| Profile | Precision | End-to-End p50 | End-to-End p99 | Throughput |
+| Workload | Profile | p50 | p99 | Throughput |
 |---|---|---:|---:|---:|
-| 1 worker, 4 threads | default | 1.61 ms | 3.20 ms | 1,087 ev/s |
-| 8 workers, 1 thread | default | 2.61 ms | 4.26 ms | 1,897 ev/s |
-| 8 workers, 1 thread | int8 | 2.53 ms | 4.51 ms | 2,189 ev/s |
+| Mixed real HTTP traffic (95% benign, 5% attack, Envoy mode) | 2 workers, 4 threads | 0.016 ms | 1.43 ms | 15,287 req/s |
+| Worst-case full encoder (`aldersond --bench`, 64 tokens, batch 1) | 1 worker, 4 threads | 0.83 ms | 0.86 ms | — |
+| Worst-case full encoder (`aldersond --bench`, 128 tokens, batch 1) | 1 worker, 4 threads | 1.97 ms | 2.05 ms | — |
+| Worst-case full encoder (`aldersond --bench`, batch 32) | 1 worker, 4 threads | — | — | 2,328 ev/s |
 
 ## Pipeline
 
 ```text
   Envoy Proxy (gRPC :50051) ──┐
   HTTP / SIEM / Agents (:8080)┼──► aldersond (Rust + ONNX Runtime)
-                              │      ├─ 1. Normalization & PII/secret redaction
-                              │      ├─ 2. Inline syntax verification
+                              │      ├─ 1. Safe HTTP fast-path & header/body normalization
+                              │      ├─ 2. Inline syntax verification & fast pre-filter
                               │      ├─ 3. Event encoder (encoder.onnx / encoder_int8.onnx)
                               │      ├─ 4. Entity state step (state_step.onnx, 2 KB/entity)
                               │      └─ 5. Tenant calibration, evidence & OCSF/Prometheus

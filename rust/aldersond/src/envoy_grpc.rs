@@ -128,6 +128,68 @@ pub struct CheckResponse {
     pub http_response: Option<HttpResponse>,
 }
 
+/// Reconstruct an HTTP/1.1 request preserving ALL security-relevant headers
+/// (User-Agent, Cookie, Referer, Origin, Host, Content-Type, Transfer-Encoding,
+/// Content-Length, Next-Action, X-*, custom headers) and up to 128 KB UTF-8-safe body.
+pub fn build_envoy_raw_http<'a, I>(
+    method: &str,
+    path: &str,
+    headers: I,
+    body: &str,
+) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    const SKIP_HEADERS: &[&str] = &[
+        "x-original-method",
+        "x-original-uri",
+        "x-tenant-id",
+        "x-actor-id",
+        "accept",
+        "accept-language",
+        "accept-encoding",
+        "accept-charset",
+        "connection",
+        "keep-alive",
+        "pragma",
+        "cache-control",
+        "upgrade-insecure-requests",
+        "dnt",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "sec-fetch-site",
+        "sec-fetch-user",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+    ];
+    let mut hdr_lines: Vec<String> = Vec::new();
+    for (k, v) in headers {
+        let kl = k.trim().to_ascii_lowercase();
+        let vs = v.trim();
+        if kl.is_empty()
+            || vs.is_empty()
+            || kl.starts_with(':')
+            || kl.starts_with("x-envoy-")
+            || SKIP_HEADERS.contains(&kl.as_str())
+        {
+            continue;
+        }
+        hdr_lines.push(format!("{}: {}", k.trim(), vs));
+    }
+    let mut out = format!("{} {} HTTP/1.1", method, path);
+    if !hdr_lines.is_empty() {
+        out.push('\n');
+        out.push_str(&hdr_lines.join("\n"));
+    }
+    if !body.is_empty() {
+        let safe_body = head_tail_utf8(body, 131_072);
+        out.push_str("\n\n");
+        out.push_str(&safe_body);
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct EnvoyAuthzService {
     sidecar: Arc<AldersonSidecar>,
@@ -172,17 +234,15 @@ impl EnvoyAuthzService {
         } else {
             http_req.path
         };
-        let ct_hdr = http_req
+        let mut hdr_pairs: Vec<(&str, &str)> = http_req
             .headers
-            .get("content-type")
-            .map(|v| format!("Content-Type: {}\n", v))
-            .unwrap_or_default();
-        let raw_log = if http_req.body.is_empty() {
-            format!("{} {} HTTP/1.1", method, path)
-        } else {
-            let safe_body = head_tail_utf8(&http_req.body, 4096);
-            format!("{} {} HTTP/1.1\n{}\n{}", method, path, ct_hdr, safe_body)
-        };
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if !http_req.host.is_empty() && !http_req.headers.contains_key("host") {
+            hdr_pairs.push(("host", http_req.host.as_str()));
+        }
+        let raw_log = build_envoy_raw_http(&method, &path, hdr_pairs, &http_req.body);
 
         let score_req = ScoreEventRequest {
             raw: raw_log,
