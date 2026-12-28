@@ -807,6 +807,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_status_json_returns_without_deadlocking() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A synchronous mutex deadlock cannot be interrupted by a Tokio timeout.
+        std::thread::spawn(move || tx.send(HookDispatcher::empty().status_json()).unwrap());
+        let status = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("empty dispatcher status did not return");
+        assert_eq!(status["configured"], 0);
+        assert_eq!(status["hooks"], serde_json::json!([]));
+    }
+
+    #[test]
     fn hmac_sha256_matches_rfc4231_vectors() {
         // RFC 4231 Test Case 1
         let key1 = [0x0bu8; 20];
@@ -1001,9 +1013,6 @@ mod tests {
         assert_eq!(parsed["class_uid"], 2004);
         assert_eq!(parsed["action"], "auto_block");
 
-        // Regression test: status_json() and prometheus_lines() must never self-deadlock
-        let empty_status = HookDispatcher::empty().status_json();
-        assert_eq!(empty_status["configured"], 0);
         let status = dispatcher.status_json();
         assert_eq!(status["configured"], 2);
         assert_eq!(status["totals"]["delivered"], 3);
