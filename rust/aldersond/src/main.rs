@@ -4,11 +4,15 @@ mod engine;
 mod envoy_grpc;
 mod hooks;
 mod sql_guard;
+mod waf_lexers;
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use axum::extract::State;
@@ -20,10 +24,9 @@ use clap::Parser;
 use mimalloc::MiMalloc;
 use serde::Deserialize;
 
-use crate::engine::{resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest};
-use crate::envoy_grpc::EnvoyAuthzService;
+use crate::engine::{percentiles, resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest};
+use crate::envoy_grpc::{build_envoy_raw_http, EnvoyAuthzService};
 use crate::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
-use crate::sql_guard::head_tail_utf8;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -58,6 +61,15 @@ struct Cli {
     /// Number of iterations for --bench
     #[arg(long, default_value_t = 120)]
     bench_iters: usize,
+    /// Offline batch-score a JSONL file of ScoreEventRequest events (zero sockets, multi-worker)
+    #[arg(long)]
+    eval_jsonl: Option<PathBuf>,
+    /// Output JSONL file path for --eval-jsonl decisions
+    #[arg(long)]
+    eval_out: Option<PathBuf>,
+    /// Route --eval-jsonl raw HTTP records through Envoy ext_authz header/body reconstruction
+    #[arg(long, default_value_t = false)]
+    eval_envoy: bool,
     /// Optional JSON file configuring multiple alert hooks (webhooks, jsonl sinks)
     #[arg(long)]
     hooks_config: Option<PathBuf>,
@@ -146,9 +158,9 @@ async fn score_batch(
 ) -> Response {
     let want_ocsf = req.format.as_deref() == Some("ocsf");
     let res = tokio::task::spawn_blocking(move || -> Result<Vec<serde_json::Value>> {
-        let mut out = Vec::with_capacity(req.events.len());
-        for ev in &req.events {
-            let dec = sc.score_event(ev)?;
+        let decs = sc.score_events_batch(&req.events)?;
+        let mut out = Vec::with_capacity(decs.len());
+        for dec in decs {
             if want_ocsf {
                 out.push(dec.to_ocsf_finding());
             } else {
@@ -189,17 +201,11 @@ async fn envoy_http_authz(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("default")
         .to_string();
-    let ct_hdr = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| format!("Content-Type: {}\n", v))
-        .unwrap_or_default();
-    let raw = if body.is_empty() {
-        format!("{} {} HTTP/1.1", method, uri)
-    } else {
-        let safe_body = head_tail_utf8(&body, 4096);
-        format!("{} {} HTTP/1.1\n{}\n{}", method, uri, ct_hdr, safe_body)
-    };
+    let hdr_pairs: Vec<(&str, &str)> = headers
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str(), vs)))
+        .collect();
+    let raw = build_envoy_raw_http(method, uri, hdr_pairs, &body);
     let req = ScoreEventRequest {
         raw,
         entity_id: actor,
@@ -259,6 +265,88 @@ async fn feedback(
     ))
 }
 
+fn reconstruct_raw_http_via_envoy(raw: &str) -> String {
+    let norm = raw.replace("\r\n", "\n");
+    // Preserve CRLF embedded inside the HTTP request line (e.g. URI/header splitting or mail injection
+    // placed before `HTTP/1.1`) instead of splitting & silently discarding injected lines!
+    let mut all_lines = norm.split('\n');
+    let first_raw = all_lines.next().unwrap_or("GET / HTTP/1.1");
+    let first_trim = first_raw.trim();
+    let first_parts: Vec<&str> = first_trim.split_whitespace().collect();
+    if first_parts.len() < 2
+        || !matches!(
+            first_parts[0],
+            "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT"
+        )
+    {
+        return raw.to_string();
+    }
+    let mut req_line = first_trim.to_string();
+    let mut rest_lines: Vec<&str> = all_lines.collect();
+    let mut hdr_start = 0usize;
+    if !first_parts
+        .last()
+        .map(|s| s.starts_with("HTTP/"))
+        .unwrap_or(false)
+    {
+        // Request target had embedded newline(s) before `HTTP/1.x` — re-join with `%0d%0a` until `HTTP/` line!
+        for (idx, ln) in rest_lines.iter().enumerate() {
+            req_line.push_str("%0d%0a");
+            req_line.push_str(ln.trim());
+            hdr_start = idx + 1;
+            if ln
+                .split_whitespace()
+                .last()
+                .map(|s| s.starts_with("HTTP/"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            if idx >= 8 {
+                break;
+            }
+        }
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    let method = parts[0];
+    let mut uri = if parts.len() >= 3
+        && parts.last().map(|s| s.starts_with("HTTP/")).unwrap_or(false)
+    {
+        parts[1..parts.len() - 1].join(" ")
+    } else {
+        parts[1..].join(" ")
+    };
+    let ul = uri.to_ascii_lowercase();
+    if ul.starts_with("http://") || ul.starts_with("https://") {
+        if let Some((_, after)) = uri.split_once("://") {
+            uri = match after.split_once('/') {
+                Some((_, rest)) => format!("/{}", rest),
+                None => "/".to_string(),
+            };
+        }
+    }
+    let mut hdrs: Vec<(&str, &str)> = Vec::new();
+    let mut body_start = rest_lines.len();
+    for (idx, ln) in rest_lines.iter().enumerate().skip(hdr_start) {
+        if ln.is_empty() {
+            body_start = idx + 1;
+            break;
+        }
+        if let Some((k, v)) = ln.split_once(':') {
+            hdrs.push((k.trim(), v.trim()));
+        } else {
+            hdrs.push(("X-Malformed-Line", ln.trim()));
+        }
+    }
+    let body = if body_start < rest_lines.len() {
+        rest_lines[body_start..].join("\n")
+    } else {
+        String::new()
+    };
+    let _ = &mut rest_lines;
+    build_envoy_raw_http(method, &uri, hdrs, &body)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -277,6 +365,108 @@ async fn main() -> Result<()> {
     if cli.bench {
         let rep = sidecar.run_native_benchmark(cli.bench_iters)?;
         println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(());
+    }
+
+    if let Some(ref in_path) = cli.eval_jsonl {
+        let f = File::open(in_path)?;
+        let reader = BufReader::new(f);
+        let mut items: Vec<(String, ScoreEventRequest)> = Vec::new();
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let ls = line.trim();
+            if ls.is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(ls)?;
+            let id = v
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("row-{}", idx));
+            let mut req: ScoreEventRequest = serde_json::from_value(v)?;
+            if cli.eval_envoy && (req.surface == "http_waf" || req.surface == "auto") {
+                req.raw = reconstruct_raw_http_via_envoy(&req.raw);
+            }
+            items.push((id, req));
+        }
+
+        let n_items = items.len();
+        let n_workers = cli.workers.max(1);
+        let t_start = Instant::now();
+        let fp_before = sidecar
+            .fastpath_skips
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let results: Vec<(String, crate::engine::ScoreDecision)> = if n_workers > 1 && n_items > 1 {
+            let chunk_sz = n_items.div_ceil(n_workers);
+            let mut all_out: Vec<(String, crate::engine::ScoreDecision)> = Vec::with_capacity(n_items);
+            std::thread::scope(|s| -> Result<()> {
+                let mut handles = Vec::new();
+                for chunk in items.chunks(chunk_sz) {
+                    let sc = Arc::clone(&sidecar);
+                    handles.push(s.spawn(move || -> Result<Vec<(String, crate::engine::ScoreDecision)>> {
+                        let reqs: Vec<ScoreEventRequest> = chunk.iter().map(|(_, r)| r.clone()).collect();
+                        let decs = sc.score_events_batch(&reqs)?;
+                        Ok(chunk
+                            .iter()
+                            .zip(decs)
+                            .map(|((id, _), d)| (id.clone(), d))
+                            .collect())
+                    }));
+                }
+                for h in handles {
+                    all_out.extend(h.join().unwrap()?);
+                }
+                Ok(())
+            })?;
+            all_out
+        } else {
+            let reqs: Vec<ScoreEventRequest> = items.iter().map(|(_, r)| r.clone()).collect();
+            let decs = sidecar.score_events_batch(&reqs)?;
+            items
+                .iter()
+                .zip(decs)
+                .map(|((id, _), d)| (id.clone(), d))
+                .collect()
+        };
+        let elapsed_s = t_start.elapsed().as_secs_f64().max(1e-6);
+        let fp_after = sidecar
+            .fastpath_skips
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let lats: Vec<f64> = results.iter().map(|(_, d)| d.latency_ms).collect();
+        let (p50, p99) = percentiles(&lats);
+
+        if let Some(ref out_path) = cli.eval_out {
+            let mut bw = BufWriter::new(File::create(out_path)?);
+            for (id, dec) in &results {
+                let row = serde_json::json!({
+                    "id": id,
+                    "tier": dec.tier,
+                    "base_score": dec.base_score,
+                    "entity_score": dec.entity_score,
+                    "syntax_hit": dec.syntax_hit,
+                    "syntax_evidence": dec.syntax_evidence,
+                    "latency_ms": dec.latency_ms,
+                });
+                writeln!(bw, "{}", serde_json::to_string(&row)?)?;
+            }
+            bw.flush()?;
+        }
+
+        let summary = serde_json::json!({
+            "n_events": n_items,
+            "workers": n_workers,
+            "threads_per_worker": cli.threads,
+            "precision": cli.precision,
+            "envoy_mode": cli.eval_envoy,
+            "elapsed_sec": (elapsed_s * 1000.0).round() / 1000.0,
+            "throughput_rps": (n_items as f64 / elapsed_s).round(),
+            "p50_ms": (p50 * 1000.0).round() / 1000.0,
+            "p99_ms": (p99 * 1000.0).round() / 1000.0,
+            "fastpath_skips": fp_after - fp_before,
+            "fastpath_pct": ((fp_after - fp_before) as f64 * 1000.0 / n_items.max(1) as f64).round() / 10.0,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
         return Ok(());
     }
 

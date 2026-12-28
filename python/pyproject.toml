@@ -1,6 +1,6 @@
 [project]
 name = "alderson"
-version = "1.0.0"
+version = "2.0.0"
 description = "Alderson zero-PyTorch ONNX streaming security sidecar runtime"
 readme = "README.md"
 license = { text = "Apache-2.0" }

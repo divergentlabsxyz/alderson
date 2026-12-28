@@ -68,7 +68,20 @@ _HTTP_BOILERPLATE_HEADERS = frozenset(
         "sec-ch-ua",
         "sec-ch-ua-mobile",
         "sec-ch-ua-platform",
+        "sec-ch-ua-arch",
+        "sec-ch-ua-bitness",
+        "sec-ch-ua-model",
+        "sec-ch-ua-full-version",
+        "sec-ch-ua-full-version-list",
+        "sec-ch-ua-platform-version",
+        "sec-gpc",
+        "priority",
+        "purpose",
+        "te",
     }
+)
+_STANDARD_BROWSER_UA_RE = re.compile(
+    r"^Mozilla/5\.0 \([A-Za-z0-9_;.,:/ +-]{4,96}\)(?: [A-Za-z0-9_./+-]+(?:\([^()]{1,64}\))?){1,12}$"
 )
 
 # Generic JSON keys that carry almost zero threat signal and inflate token counts heavily
@@ -1039,6 +1052,10 @@ def _canonicalize_mcp_tool_call(obj: dict[str, Any]) -> str:
     arg_parts = _flatten_compact_json(args, max_items=8) if args else []
     if not arg_parts and obj.get("arguments") and isinstance(obj.get("arguments"), str):
         arg_parts = [_clean_val(obj["arguments"], 220)]
+    res_raw = params.get("result") or params.get("output") or obj.get("output")
+    if res_raw is None and isinstance(obj.get("result"), str):
+        res_raw = obj.get("result")
+    res_txt = _clean_val(res_raw, 420) if res_raw is not None else ""
     target = _clean_val(obj.get("target_uri") or obj.get("resource") or params.get("uri") or "", 140)
     fields = [
         f"op=mcp:{server}:{tool}",
@@ -1047,6 +1064,7 @@ def _canonicalize_mcp_tool_call(obj: dict[str, Any]) -> str:
         f"actor=Agent/{actor}" + (f"/{delegated}" if delegated else ""),
         f"target={target}" if target else "",
         f"args={' '.join(arg_parts)}" if arg_parts else "",
+        f"result={res_txt}" if res_txt else "",
     ]
     return " ".join(f for f in fields if f)
 
@@ -1200,8 +1218,25 @@ def _canonicalize_http_request(text: str) -> str:
     body_lines: list[str] = []
     in_body = False
     # Pre-scan for RFC-7230 smuggling cues (Transfer-Encoding or duplicate Content-Length) so we keep Content-Length
-    raw_hdr_names = [ln.split(":", 1)[0].strip().lower() for ln in lines[1:] if ":" in ln]
-    keep_content_length = ("transfer-encoding" in raw_hdr_names) or (raw_hdr_names.count("content-length") > 1)
+    raw_hdr_lines = []
+    for ln in lines[1:]:
+        if not ln.strip():
+            break
+        if ":" in ln:
+            raw_hdr_lines.append(ln)
+    raw_hdr_names = [ln.split(":", 1)[0].strip().lower() for ln in raw_hdr_lines]
+    keep_content_length = (
+        ("transfer-encoding" in raw_hdr_names)
+        or ("x-original-transfer-encoding" in raw_hdr_names)
+        or (raw_hdr_names.count("content-length") > 1)
+    )
+    content_type_low = ""
+    for ln in raw_hdr_lines:
+        hn, hv = ln.split(":", 1)
+        if hn.strip().lower() == "content-type":
+            content_type_low = hv.strip().lower()
+            break
+
     for ln in lines[1:]:
         if not in_body:
             if not ln.strip():
@@ -1216,12 +1251,16 @@ def _canonicalize_http_request(text: str) -> str:
                 if hn_low in _HTTP_BOILERPLATE_HEADERS and not (hn_low == "content-length" and keep_content_length):
                     continue
                 # Strip standard RFC-1123 Host headers while preserving anomalous Host values
-                if hn_low == "host" and re.fullmatch(r"[A-Za-z0-9.-]+(?::\d{1,5})?", hv):
+                if hn_low in {"host", "x-original-host"} and re.fullmatch(r"[A-Za-z0-9.-]+(?::\d{1,5})?", hv):
                     continue
                 # Strip purely opaque RFC-6265 Cookie pairs (`JSESSIONID=<hash>`, `sessionid=abc`, `secure=true`)
                 # while preserving ANY cookie containing injection/metacharacter syntax (', ", <, $, {, %, .., /, spaces)!
+                # Drop standard clean browser User-Agents (saves ~45 tokens & prevents Chrome-UA shortcuts while keeping ALL suspicious/scanner/attack UAs!)
+                if hn_low == "user-agent" and hv.startswith("Mozilla/5.0 (") and len(hv) <= 240 and not any(ch in hv for ch in "<>{}$'\"`|\\") and not any(tok in hv.lower() for tok in ("sqlmap", "nikto", "nmap", "masscan", "zgrab", "dirbuster", "gobuster", "wpscan", "nuclei", "acunetix", "appspider", "burp", "hydra", "commix", "havij", "nessus", "openvas", "metasploit", "w3af", "arachni", "appscan", "netsparker", "nettacker", "skipfish", "webinspect", "zmeu", "morfeus", "wfuzz", "ffuf", "dalfox", "xsstrike", "qualys", "blackwidow", "n-stealth", "n-stalker", "panoptic", "detectify", "mozlila")):
+                    continue
                 if hn_low == "cookie":
                     susp_pairs: list[str] = []
+                    preserve_semi = False
                     for pair in hv.split(";"):
                         ps = pair.strip()
                         if not ps:
@@ -1237,11 +1276,13 @@ def _canonicalize_http_request(text: str) -> str:
                             )
                             if not is_benign_kv:
                                 susp_pairs.append(ps)
-                        elif not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", ps):
-                            susp_pairs.append(ps)
+                        else:
+                            if ps.lower() in {"id", "whoami", "uname", "pwd", "ls", "cat", "sh", "bash", "env", "printenv", "ping", "curl", "wget", "nc", "sleep", "echo", "dir", "ifconfig", "ipconfig", "netstat", "ps", "hostname"} or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", ps):
+                                preserve_semi = True
+                                susp_pairs.append(ps)
                     if not susp_pairs:
                         continue
-                    hv = "; ".join(susp_pairs)
+                    hv = (";" if preserve_semi else "") + "; ".join(susp_pairs)
                 # Strip scheme+domain prefix from Referer/Origin while keeping path/query (preserves XSS/SQLi in Referer)
                 if hn_low in {"referer", "origin"} and hv.lower().startswith(("http://", "https://")):
                     after = hv.split("://", 1)[1]
@@ -1250,7 +1291,17 @@ def _canonicalize_http_request(text: str) -> str:
                         continue
                 # Scrub syntax-safe Authorization / API-key tokens (preserving injected headers verbatim!)
                 hv = _scrub_secret_header_value(hn_low, hv)
-                headers.append(f"{h_name.strip()}:{hv[:180]}")
+                # Decode URL/Unicode encodings inside attack-bearing headers (Referer, Cookie, User-Agent, X-*)
+                if "%" in hv or "\\u" in hv or "\\x" in hv or "&#" in hv:
+                    hv_dec = hv
+                    if re.search(r"%[0-9a-fA-F]{2}", hv_dec):
+                        hv_dec = urllib.parse.unquote_plus(hv_dec)
+                        if re.search(r"%[0-9a-fA-F]{2}", hv_dec):
+                            hv_dec = urllib.parse.unquote_plus(hv_dec)
+                    if "&#" in hv_dec:
+                        hv_dec = html.unescape(hv_dec)
+                    hv = hv_dec.replace("\r\n", " <crlf> ").replace("\n", " <crlf> ").replace("\r", " <crlf> ")
+                headers.append(f"{h_name.strip()}:{hv[:240]}")
             else:
                 in_body = True
                 body_lines.append(ln)
@@ -1259,30 +1310,48 @@ def _canonicalize_http_request(text: str) -> str:
 
     body = "\n".join(body_lines).strip()
 
+    # Binary/compressed body guard: protobuf, gzip, octet-stream, or >15% non-printable binary bytes
+    # must NEVER emit `<bad_utf8>` LFI false positives or corrupt neural tokens!
+    def _is_binary_body(b: str, ct: str, q: str) -> bool:
+        if not b:
+            return False
+        if any(k in ct for k in ("application/x-protobuf", "application/protobuf", "application/grpc", "application/octet-stream", "image/", "audio/", "video/", "font/", "application/gzip", "application/zip")):
+            return True
+        if b.startswith("\x1f\x8b"):
+            return True
+        sample = b[:512]
+        bad_cnt = sum(1 for ch in sample if ch == "\ufffd" or (ord(ch) < 0x20 and ch not in "\t\n\r"))
+        if bad_cnt / max(1, len(sample)) >= 0.12 and ("compress=1" in q or bad_cnt >= 12):
+            return True
+        return False
+
+    body_is_binary = _is_binary_body(body, content_type_low, query)
+
     #   1. Recursive URL decoding (up to 2 passes) + HTML entity + JSON `\uXXXX` / `\xXX` decoding
     #      so obfuscated XSS/SQLi (e.g. `\u006a\u0061\u0076\u0061\u0073\u0063...`) is exposed cleanly.
     #   2. Run-length collapsing (`AAAA...` x 8192 -> `AAAA<rep:8192>`) + head+tail slicing
     #      so 8KB buffer-padding WAF evasions never push trailing exploits past the truncation cap.
-    #   3. Overlong/invalid UTF-8 (`\ufffd+`) marked as `<bad_utf8>`.
+    #   3. Overlong/invalid UTF-8 (`%c0%af`, `%e0%80%af`) marked as `<bad_utf8>` ONLY in URL path/query.
     #   4. Body newlines collapse to space (NOT ` ; `), while path/query CRLFs emit `<crlf>`.
     def _decode_unicode_and_hex(s: str) -> str:
         if "\\u" in s or "\\U" in s:
             def _u_sub(m: re.Match[str]) -> str:
                 cp = int(m.group(1), 16)
                 return chr(cp) if (0x20 <= cp <= 0x7E or cp in (0x09, 0x0A, 0x0D)) else m.group(0)
+            s = re.sub(r"\\u\{([0-9a-fA-F]{1,6})\}", _u_sub, s)
             s = re.sub(r"\\u([0-9a-fA-F]{4})", _u_sub, s)
         if "\\x" in s:
             def _x_sub(m: re.Match[str]) -> str:
                 cp = int(m.group(1), 16)
                 return chr(cp) if (0x20 <= cp <= 0x7E or cp in (0x09, 0x0A, 0x0D)) else m.group(0)
             s = re.sub(r"\\x([0-9a-fA-F]{2})", _x_sub, s)
-        if "&#" in s:
+        if "&#" in s or "&lt;" in s.lower() or "&gt;" in s.lower():
             s = html.unescape(s)
         return s
 
     def _collapse_padding(s: str) -> str:
-        # Collapse repetitive 24+ char padding runs (e.g. 8KB `A` buffer-overflow/WAF bypass padding)
-        return re.sub(r"([A-Za-z0-9_=+-])\1{23,}", lambda m: f"{m.group(1)*4}<rep:{len(m.group(0))}>", s)
+        # Collapse repetitive 24+ char padding runs identically to Rust waf_lexers (no synthetic <rep:N> token!)
+        return re.sub(r"([A-Za-z0-9_=+-])\1{23,}", lambda m: m.group(1) * 4, s)
 
     def _head_tail_cap(s: str, max_len: int) -> str:
         if len(s) <= max_len:
@@ -1316,26 +1385,24 @@ def _canonicalize_http_request(text: str) -> str:
             return p
         return norm
 
-    def _percent_decode_once(s: str) -> str:
+    def _percent_decode_once(s: str, mark_overlong: bool = True) -> str:
         """Decode `%XX` / `+` trying UTF-8 first, then printable ISO-8859-1/Latin-1 (e.g. Spanish/French
         accented names `%E1`/`%E9`/`%F1`), while flagging overlong UTF-8 (`%C0%AF`) as `<bad_utf8>`!"""
         if "%" not in s and "+" not in s:
             return s
-        # Detect explicit overlong UTF-8 evasion byte sequences (`%C0`/`%C1` or `%E0%80..%9F`) BEFORE decoding
-        if re.search(r"(?i)%(?:c[01]|e0%[89][0-9a-f]|f0%8[0-9a-f])", s):
+        if mark_overlong and re.search(r"(?i)%(?:c[01]|e0%[89][0-9a-f]|f0%8[0-9a-f])", s):
             s = re.sub(r"(?i)%(?:c[01]|e0%[89][0-9a-f]|f0%8[0-9a-f])(?:%[0-9a-f]{2})?", " <bad_utf8> ", s)
         raw_b = urllib.parse.unquote_to_bytes(s.replace("+", " "))
         try:
             return raw_b.decode("utf-8")
         except UnicodeDecodeError:
-            # Valid printable ISO-8859-1 / Latin-1 text (0xA0..0xFF accented chars, no raw binary control bytes)
             out_chars: list[str] = []
             for b in raw_b:
                 if b == 0:
                     out_chars.append(" <nul> ")
                 elif b >= 0xA0 or b in (0x09, 0x0A, 0x0D) or 0x20 <= b <= 0x7E:
                     out_chars.append(chr(b))
-                else:
+                elif mark_overlong:
                     out_chars.append(" <bad_utf8> ")
             return "".join(out_chars)
 
@@ -1343,30 +1410,37 @@ def _canonicalize_http_request(text: str) -> str:
         if not s:
             return ""
         if re.search(r"%[0-9a-fA-F]{2}", s):
-            s = _percent_decode_once(s)
+            s = _percent_decode_once(s, mark_overlong=(not is_body))
             if re.search(r"%[0-9a-fA-F]{2}", s):
-                s = _percent_decode_once(s)
+                s = _percent_decode_once(s, mark_overlong=(not is_body))
+        if any(ent in s.lower() for ent in ("&#", "&lt;", "&gt;", "&quot;", "&apos;")):
+            s = html.unescape(s)
         s = _decode_unicode_and_hex(s)
         s = s.replace("\x00", " <nul> ")
         if "\ufffd" in s:
-            s = re.sub(r"\ufffd+", " <bad_utf8> ", s)
+            s = re.sub(r"\ufffd+", " " if is_body else " <bad_utf8> ", s)
         s = _collapse_padding(s)
         nl_rep = " " if is_body else " <crlf> "
         s = s.replace("\r\n", nl_rep).replace("\n", nl_rep).replace("\r", nl_rep)
         s = _WHITESPACE_RE.sub(" ", s).strip()
         return _head_tail_cap(s, max_len)
 
-    dec_path = _normalize_rfc3986_safe_path(_decode_http_field(path, 260, is_body=False))
-    dec_query = _scrub_syntax_safe_pii(_decode_http_field(query, 500, is_body=False))
-    dec_body = _scrub_syntax_safe_pii(_decode_http_field(body, 800, is_body=True))
+    dec_path = _normalize_rfc3986_safe_path(_decode_http_field(path, 200, is_body=False))
+    dec_query = _scrub_syntax_safe_pii(_decode_http_field(query, 360, is_body=False))
+    if body_is_binary:
+        dec_body = f"<binary_body len={len(body)}>"
+    else:
+        # Collapse huge padding runs BEFORE head/tail slicing (360B keeps neural tokens compact
+        # while syntax_verifier/waf_lexers scan the full 128KB raw body!)
+        dec_body = _scrub_syntax_safe_pii(_decode_http_field(body, 360, is_body=True))
 
-    # Put body BEFORE verbose headers (Cookie/User-Agent) so POST payloads never get truncated at 512 tok
+    # Put body BEFORE verbose headers (Cookie/User-Agent) so POST payloads never get truncated
     fields = [
         f"method={method}",
         f"path={dec_path}",
         f"query={dec_query}" if dec_query else "",
         f"body={dec_body}" if dec_body else "",
-        f"hdr={' ; '.join(headers[:8])}" if headers else "",
+        f"hdr={' ; '.join(headers[:4])}" if headers else "",
     ]
     return " ".join(f for f in fields if f)
 

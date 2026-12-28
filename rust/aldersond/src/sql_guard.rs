@@ -4,7 +4,12 @@
 //! developer comments, markdown code blocks, or documentation while keeping strict
 //! inline blocking on real SQL injection payloads and prose-padding bypass attempts.
 
+use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
+
+fn re_ascii(pat: &str) -> BytesRegex {
+    BytesRegex::new(&format!("(?-u){}", pat)).unwrap()
+}
 
 const SQL_ENGLISH_NON_TABLES: &[&str] = &[
     "the", "a", "an", "my", "our", "your", "their", "this", "that", "these", "those", "his",
@@ -21,7 +26,8 @@ const PROSE_FIELD_KEYS: &[&str] = &[
 ];
 
 const SEARCH_QUERY_KEYS: &[&str] = &[
-    "q", "query", "search", "s", "keyword", "keywords", "term", "prompt", "question",
+    "q", "query", "search", "s", "keyword", "keywords", "term", "prompt", "question", "msg",
+    "message", "content", "text", "comment", "pq", "bq", "qry",
 ];
 
 const PROSE_STOPWORDS: &[&str] = &[
@@ -52,15 +58,16 @@ const SQL_KEYWORDS_FOR_PROSE: &[&str] = &[
 ];
 
 pub struct SqlGuard {
-    union_select_re: Regex,
+    union_select_re: BytesRegex,
+    select_word_re: BytesRegex,
     select_from_re: Regex,
-    stacked_re: Regex,
-    func_re: Regex,
-    tautology_re: Regex,
-    comment_obf_re: Regex,
+    stacked_re: BytesRegex,
+    func_re: BytesRegex,
+    tautology_re: BytesRegex,
+    comment_obf_re: BytesRegex,
     breakout_re: Regex,
     leading_breakout_re: Regex,
-    sql_signal_re: Regex,
+    sql_signal_re: BytesRegex,
     sql_pre_delim_re: Regex,
     sql_clause_after_re: Regex,
     fenced_code_re: Regex,
@@ -74,30 +81,26 @@ pub struct SqlGuard {
 impl SqlGuard {
     pub fn new() -> Self {
         Self {
-            union_select_re: Regex::new(
-                r"(?i)(?:(?:['\x22`)\d;=]|\*/)\s*\bunion\b(?:\s|/\*.*?\*/|\+)+(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?\bselect\b|\bunion\b(?:\s|/\*.*?\*/|\+)+(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?\bselect\b(?:\s|/\*.*?\*/|\+)+(?:\*|\bnull\b|\d+|@@|['\x22`(]|0x|[a-z_]\w*\s*,|[a-z_]\w*(?:\.[a-z_]\w*)?\s+\bfrom\b))",
-            )
-            .unwrap(),
+            union_select_re: re_ascii(
+                r"(?i)(?:(?:['\x22`)\d;=]|\*/)\s*\bunion\b(?:\s|/\*.*?\*/|\+)+(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?(?:\(\s*)?\bselect\b|\bunion\b(?:\s|/\*.*?\*/|\+)+(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?(?:\(\s*)?\bselect\b(?:\s|/\*.*?\*/|\+)+(?:\*|\bnull\b|\d+|@@|['\x22`(]|0x|[a-z_]\w*\s*,|[a-z_]\w*(?:\.[a-z_]\w*)?\s+\bfrom\b))",
+            ),
+            select_word_re: re_ascii(r"(?i)\bselect\b"),
             select_from_re: Regex::new(
                 r"(?i)\bselect\b(?:\s|/\*.*?\*/)+([a-zA-Z0-9_*,()@`'\x22.\s]{1,80}?)(?:\s|/\*.*?\*/)+\bfrom\b(?:\s|/\*.*?\*/)+([a-zA-Z0-9_`.\x22'(\[]+)(?:\s+([a-zA-Z0-9_`\x22']+))?",
             )
             .unwrap(),
-            stacked_re: Regex::new(
+            stacked_re: re_ascii(
                 r"(?i);\s*(?:drop\s+(?:table|database|schema|view|user)\b|truncate\s+table\b|delete\s+from\b|insert\s+into\b|update\s+[a-z_]\w*\s+set\b|alter\s+table\b|create\s+(?:table|user|function)\b|exec(?:ute)?\s+(?:xp_|sp_|\w+\()|declare\s+@|waitfor\s+delay\b|shutdown\b|select\s+[\w*,(@])",
-            )
-            .unwrap(),
-            func_re: Regex::new(
+            ),
+            func_re: re_ascii(
                 r"(?i)(?:\b(?:pg_sleep|sleep|benchmark|extractvalue|updatexml|load_file|group_concat|concat_ws)\s*\(|\bwaitfor\s+delay\b|\binto\s+(?:out|dump)file\s+['\x22]|\b(?:from|join)\s+(?:information_schema\.[a-z_]+|sys\.tables|sysobjects)\b|\b(?:xp_cmdshell|utl_inaddr|dbms_pipe)\b|\bversion\s*\(\s*\)|@@(?:version|datadir)\b|\bchar\s*\(\s*\d{2,3}\s*,)",
-            )
-            .unwrap(),
-            tautology_re: Regex::new(
-                r"(?i)(?:['\x22`\)]\s*(?:or|and|xor)\s+(?:\d+\s*(?:=|!=|<>|<|>)\s*\d+|['\x22`]\w+['\x22`]\s*=\s*['\x22`]?\w+['\x22`]?|\w+\s*=\s*\w+|(?:true|1)\b(?:\s*(?:--|\#|/\*|\)|;|$|&))|not\s+false\b)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\x22]\w+['\x22]\s*=\s*['\x22]?\w+['\x22]?)|['\x22`]\s*(?:--(?:\s|$|\+|%20)|/\*.*?\*/)|\b(?:order|group)\s+by\s+\d{1,3}\s*(?:--|\#|/\*|$)|\bhaving\s+\d+\s*=\s*\d+|\bwaitfor\s+delay\s+['\x22]\d)",
-            )
-            .unwrap(),
-            comment_obf_re: Regex::new(
+            ),
+            tautology_re: re_ascii(
+                r"(?i)(?:['\x22`\)]\s*(?:or|and|xor|\|\||&&)\s*(?:\d+\s*(?:=|!=|<>|<|>)\s*\d+|['\x22`]\w*['\x22`]\s*(?:=|!=|<>|\blike\b|\brlike\b)\s*['\x22`]?\w*['\x22`]?|\w+\s*=\s*\w+|(?:true|1)\b(?:\s*(?:--|\#|/\*|\)|;|$|&))|not\s+false\b)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\x22]\w*['\x22]\s*=\s*['\x22]?\w*['\x22]?)|['\x22`]\s*(?:--(?:\s|$|\+|%20)|/\*.*?\*/)|\b(?:order|group)\s+by\s+\d{1,3}\s*(?:--|\#|/\*|$)|\bhaving\s+\d+\s*=\s*\d+|\bwaitfor\s+delay\s+['\x22]\d)",
+            ),
+            comment_obf_re: re_ascii(
                 r"(?i)(?:/\*!\d*\s*(?:select|union|and|or|from|where|sleep)\b|\b(?:select|union|and|or)\s*/\*.*?\*/\s*(?:select|from|\d))",
-            )
-            .unwrap(),
+            ),
             breakout_re: Regex::new(
                 r"(?i)(?:['\x22`]\s*(?:(?:or|and|xor|union)\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\x22]\w+['\x22]\s*=\s*['\x22]\w+['\x22])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*)",
             )
@@ -106,10 +109,9 @@ impl SqlGuard {
                 r"(?i)^\s*(?:['\x22`]|(?:\d+\s*['\x22`])|;\s*(?:drop|select|delete|insert|update|exec|waitfor))",
             )
             .unwrap(),
-            sql_signal_re: Regex::new(
+            sql_signal_re: re_ascii(
                 r"(?i)(?:\bselect\b.{1,80}\bfrom\b|\bunion\b(?:\s+all)?\s+\bselect\b|\bdrop\s+table\b|\binsert\s+into\b|\bupdate\s+[a-z_]\w*\s+set\b|\bdelete\s+from\b|\b(?:create|alter|truncate)\s+table\b|\binformation_schema\b|\border\s+by\b|\bgroup\s+by\b)",
-            )
-            .unwrap(),
+            ),
             sql_pre_delim_re: Regex::new(r"(?i)(?:['\x22`;(=,]|\*/|\bunion(?:\s+all)?)\s*$").unwrap(),
             sql_clause_after_re: Regex::new(
                 r"(?i)\b(?:where|union|limit|order\s+by|group\s+by|having|join)\b|--|/\*|;",
@@ -142,20 +144,45 @@ impl SqlGuard {
         } else {
             decoded
         };
-        if self.union_select_re.is_match(decoded) {
-            return Some("sqli:union_select");
+        let db = decoded.as_bytes();
+        if let Some(m) = self.union_select_re.find(db) {
+            let mut is_english_homonym = false;
+            let matched = &decoded[m.start()..m.end()];
+            let ml = matched.to_ascii_lowercase();
+            let starts_with_delim = matched
+                .bytes()
+                .next()
+                .map(|b| matches!(b, b'\'' | b'"' | b'`' | b')' | b';' | b'=' | b'*') || b.is_ascii_digit())
+                .unwrap_or(false);
+            if !starts_with_delim && ml.ends_with("from") {
+                let tail = decoded[m.end()..].trim_start();
+                let next_w = tail
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if SQL_ENGLISH_NON_TABLES.contains(&next_w.as_str()) {
+                    is_english_homonym = true;
+                }
+            }
+            if !is_english_homonym {
+                return Some("sqli:union_select");
+            }
         }
-        if self.stacked_re.is_match(decoded) {
+        if self.stacked_re.is_match(db) {
             return Some("sqli:stacked_query");
         }
-        if self.func_re.is_match(decoded) {
+        if self.func_re.is_match(db) {
             return Some("sqli:blind_or_meta_func");
         }
-        if self.tautology_re.is_match(decoded) {
+        if self.tautology_re.is_match(db) {
             return Some("sqli:boolean_tautology");
         }
-        if self.comment_obf_re.is_match(decoded) {
+        if self.comment_obf_re.is_match(db) {
             return Some("sqli:comment_obfuscation");
+        }
+        if !self.select_word_re.is_match(db) {
+            return None;
         }
         for caps in self.select_from_re.captures_iter(decoded) {
             let full = caps.get(0).unwrap();
@@ -200,7 +227,7 @@ impl SqlGuard {
     }
 
     fn contains_sql_signal(&self, text: &str) -> bool {
-        self.check_sqli_syntax(text).is_some() || self.sql_signal_re.is_match(text)
+        self.check_sqli_syntax(text).is_some() || self.sql_signal_re.is_match(text.as_bytes())
     }
 
     fn prose_word_stats(&self, text: &str) -> (usize, usize, usize) {
@@ -241,6 +268,23 @@ impl SqlGuard {
                     return true;
                 }
             }
+        }
+
+        // Natural-language CJK prose discussing SQL (e.g. search queries with `>= 6` CJK chars and ZERO
+        // ASCII quote/comment/semicolon SQLi break-out syntax).
+        let cjk_cnt = s
+            .chars()
+            .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            .count();
+        if cjk_cnt >= 6
+            && !s.contains('\'')
+            && !s.contains('"')
+            && !s.contains('`')
+            && !s.contains("--")
+            && !s.contains("/*")
+            && !s.contains(';')
+        {
+            return true;
         }
 
         if let Some(bm) = self.breakout_re.find(s) {
@@ -326,7 +370,11 @@ impl SqlGuard {
             if !SEARCH_QUERY_KEYS.contains(&k.as_str()) {
                 return false;
             }
-            if self.breakout_re.is_match(&v) || self.leading_breakout_re.is_match(&v) {
+            if self.leading_breakout_re.is_match(&v)
+                || v.bytes().any(|b| matches!(b, b'\'' | b'"' | b'`' | b';'))
+                || v.contains("--")
+                || v.contains("/*")
+            {
                 return false;
             }
             if !self.text_is_sql_in_natural_prose(&v) {
@@ -341,8 +389,13 @@ impl SqlGuard {
         if b.is_empty() {
             return false;
         }
+        // Fast guard for huge JSON/telemetry bodies (e.g. 100-500 KB analytics POSTs):
+        // skip expensive full serde_json DOM allocation when no SQL syntax exists in body!
+        if b.len() > 8192 && !self.contains_sql_signal(b) {
+            return false;
+        }
 
-        if b.starts_with('{') && b.ends_with('}') {
+        if b.starts_with('{') && b.ends_with('}') && b.len() <= 65_536 {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(b) {
                 if val.is_object() {
                     let mut leaves: Vec<(String, String)> = Vec::new();
@@ -418,7 +471,7 @@ impl SqlGuard {
                 if !self.query_is_non_breakout_search_prose(&query) {
                     return false;
                 }
-                if body.is_empty() {
+                if body.is_empty() || !self.contains_sql_signal(&body) {
                     return true;
                 }
             }
@@ -472,8 +525,33 @@ pub fn url_decode_lossy(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub fn url_decode_percent_only(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h1), Some(h2)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h1 << 4) | h2) as u8);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn url_decode_twice(s: &str) -> String {
-    url_decode_lossy(&url_decode_lossy(s))
+    // Pass 1 decodes `%HH` and form `+` -> space; Pass 2 decodes `%HH` ONLY so `%2B` stays `+`!
+    url_decode_percent_only(&url_decode_lossy(s))
 }
 
 fn parse_form_pairs(s: &str) -> Vec<(String, String)> {
