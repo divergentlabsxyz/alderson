@@ -12,10 +12,11 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,8 +26,17 @@ use mimalloc::MiMalloc;
 use serde::Deserialize;
 
 use crate::engine::{percentiles, resolve_default_ort_dylib, AldersonSidecar, ScoreEventRequest};
-use crate::envoy_grpc::{build_envoy_raw_http, EnvoyAuthzService};
+use crate::envoy_grpc::{build_envoy_raw_http, extract_xff_actor, EnvoyAuthzService};
 use crate::hooks::{HookConfig, HookDispatcher, HookKind, PayloadFormat};
+
+const MAX_BATCH_EVENTS: usize = 1024;
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+struct AppState {
+    sidecar: Arc<AldersonSidecar>,
+    trust_forwarded_headers: bool,
+}
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -91,6 +101,9 @@ struct Cli {
     /// Append newline-delimited alert JSON to a file path, stdout, or stderr
     #[arg(long)]
     jsonl_output: Option<String>,
+    /// Trust X-Forwarded-For leftmost hop and X-Tenant-Id / X-Actor-Id from upstream proxy
+    #[arg(long, default_value_t = false)]
+    trust_forwarded_headers: bool,
 }
 
 #[derive(Deserialize)]
@@ -104,7 +117,7 @@ struct BatchRequest {
 struct FeedbackRequest {
     #[serde(default = "default_tenant")]
     tenant_id: String,
-    #[serde(default = "default_surface")]
+    #[serde(default = "default_surface", alias = "stratum")]
     surface: String,
     #[serde(default = "default_true")]
     is_false_positive: bool,
@@ -121,30 +134,31 @@ fn default_true() -> bool {
     true
 }
 
-async fn healthz(State(sc): State<Arc<AldersonSidecar>>) -> Json<serde_json::Value> {
-    Json(sc.health_json())
+async fn healthz(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(st.sidecar.health_json())
 }
 
-async fn metrics(State(sc): State<Arc<AldersonSidecar>>) -> Response {
+async fn metrics(State(st): State<AppState>) -> Response {
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-        sc.prometheus_metrics(),
+        st.sidecar.prometheus_metrics(),
     )
         .into_response()
 }
 
 async fn score_one(
-    State(sc): State<Arc<AldersonSidecar>>,
+    State(st): State<AppState>,
     Json(req): Json<ScoreEventRequest>,
 ) -> Response {
     let want_ocsf = req.format.as_deref() == Some("ocsf");
+    let sc = Arc::clone(&st.sidecar);
     match tokio::task::spawn_blocking(move || sc.score_event(&req)).await {
         Ok(Ok(dec)) => {
             if want_ocsf {
                 Json(dec.to_ocsf_finding()).into_response()
             } else {
-                Json(serde_json::to_value(dec).unwrap()).into_response()
+                Json(serde_json::to_value(dec).unwrap_or_else(|_| serde_json::json!({}))).into_response()
             }
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
@@ -153,10 +167,20 @@ async fn score_one(
 }
 
 async fn score_batch(
-    State(sc): State<Arc<AldersonSidecar>>,
+    State(st): State<AppState>,
     Json(req): Json<BatchRequest>,
 ) -> Response {
+    if req.events.len() > MAX_BATCH_EVENTS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("batch exceeds maximum of {} events", MAX_BATCH_EVENTS)
+            })),
+        )
+            .into_response();
+    }
     let want_ocsf = req.format.as_deref() == Some("ocsf");
+    let sc = Arc::clone(&st.sidecar);
     let res = tokio::task::spawn_blocking(move || -> Result<Vec<serde_json::Value>> {
         let decs = sc.score_events_batch(&req.events)?;
         let mut out = Vec::with_capacity(decs.len());
@@ -178,34 +202,58 @@ async fn score_batch(
 }
 
 async fn envoy_http_authz(
-    State(sc): State<Arc<AldersonSidecar>>,
+    State(st): State<AppState>,
     headers: HeaderMap,
-    body: String,
+    body: Bytes,
 ) -> Response {
     let method = headers
         .get("x-original-method")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("POST");
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "POST".to_string());
     let uri = headers
         .get("x-original-uri")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("/");
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/".to_string());
     let actor = headers
         .get("x-forwarded-for")
-        .or_else(|| headers.get("x-actor-id"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("envoy-client")
-        .to_string();
-    let tenant = headers
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("default")
-        .to_string();
-    let hdr_pairs: Vec<(&str, &str)> = headers
+        .and_then(|v| extract_xff_actor(&String::from_utf8_lossy(v.as_bytes()), st.trust_forwarded_headers))
+        .or_else(|| {
+            if st.trust_forwarded_headers {
+                headers
+                    .get("x-actor-id")
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "envoy-client".to_string());
+    let tenant = if st.trust_forwarded_headers {
+        headers
+            .get("x-tenant-id")
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string())
+    } else {
+        "default".to_string()
+    };
+    let owned_hdrs: Vec<(String, String)> = headers
         .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str(), vs)))
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
         .collect();
-    let raw = build_envoy_raw_http(method, uri, hdr_pairs, &body);
+    let hdr_pairs: Vec<(&str, &str)> = owned_hdrs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let body_str = String::from_utf8_lossy(&body);
+    let raw = build_envoy_raw_http(&method, &uri, hdr_pairs, &body_str);
     let req = ScoreEventRequest {
         raw,
         entity_id: actor,
@@ -219,14 +267,29 @@ async fn envoy_http_authz(
         route_expected_prose: false,
         format: None,
     };
+    let sc = Arc::clone(&st.sidecar);
     match tokio::task::spawn_blocking(move || sc.score_event(&req)).await {
         Ok(Ok(dec)) => {
-            let status = if dec.tier == "auto_block" {
-                StatusCode::FORBIDDEN
+            if dec.tier == "auto_block" {
+                // Omit internal scores, latency, and rule evidence from external 403 responses.
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "tier": "auto_block",
+                        "blocked": true,
+                    })),
+                )
+                    .into_response()
             } else {
-                StatusCode::OK
-            };
-            (status, Json(dec)).into_response()
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "tier": dec.tier,
+                        "blocked": false,
+                    })),
+                )
+                    .into_response()
+            }
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
@@ -241,23 +304,23 @@ struct TestHookRequest {
     tenant_id: String,
 }
 
-async fn hooks_status(State(sc): State<Arc<AldersonSidecar>>) -> Json<serde_json::Value> {
-    Json(sc.hooks_status_json())
+async fn hooks_status(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(st.sidecar.hooks_status_json())
 }
 
 async fn hooks_test(
-    State(sc): State<Arc<AldersonSidecar>>,
+    State(st): State<AppState>,
     body: Option<Json<TestHookRequest>>,
 ) -> Json<serde_json::Value> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    Json(sc.emit_test_hook(req.hook.as_deref(), &req.tenant_id))
+    Json(st.sidecar.emit_test_hook(req.hook.as_deref(), &req.tenant_id))
 }
 
 async fn feedback(
-    State(sc): State<Arc<AldersonSidecar>>,
+    State(st): State<AppState>,
     Json(req): Json<FeedbackRequest>,
 ) -> Json<serde_json::Value> {
-    Json(sc.record_feedback(
+    Json(st.sidecar.record_feedback(
         &req.tenant_id,
         &req.surface,
         req.is_false_positive,
@@ -347,12 +410,31 @@ fn reconstruct_raw_http_via_envoy(raw: &str) -> String {
     build_envoy_raw_http(method, &uri, hdrs, &body)
 }
 
+async fn wait_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(dylib) = resolve_default_ort_dylib() {
-        std::env::set_var("ORT_DYLIB_PATH", dylib);
-    }
+    let default_dylib = resolve_default_ort_dylib();
 
     let sidecar = Arc::new(AldersonSidecar::load(
         &cli.bundle,
@@ -360,6 +442,7 @@ async fn main() -> Result<()> {
         cli.threads,
         cli.workers,
         !cli.skip_sha256,
+        default_dylib.as_deref(),
     )?);
 
     if cli.bench {
@@ -525,6 +608,10 @@ async fn main() -> Result<()> {
         sidecar.attach_hooks(dispatcher);
     }
 
+    let app_state = AppState {
+        sidecar: Arc::clone(&sidecar),
+        trust_forwarded_headers: cli.trust_forwarded_headers,
+    };
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
@@ -534,11 +621,15 @@ async fn main() -> Result<()> {
         .route("/v1/feedback", post(feedback))
         .route("/v1/hooks", get(hooks_status))
         .route("/v1/hooks/test", post(hooks_test))
-        .with_state(Arc::clone(&sidecar));
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .with_state(app_state);
 
     let http_addr = SocketAddr::from(([0, 0, 0, 0], cli.http_port));
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], cli.grpc_port));
-    let grpc_svc = EnvoyAuthzService::new(Arc::clone(&sidecar));
+    let grpc_svc = EnvoyAuthzService::with_trust_forwarded(
+        Arc::clone(&sidecar),
+        cli.trust_forwarded_headers,
+    );
 
     eprintln!(
         "aldersond ({}, workers={}, threads={}, hooks={}) | HTTP={} | Envoy ext_authz gRPC={}",
@@ -550,15 +641,30 @@ async fn main() -> Result<()> {
         grpc_addr
     );
 
-    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
-    let http_fut = axum::serve(http_listener, app);
-    let grpc_fut = tonic::transport::Server::builder()
-        .add_service(grpc_svc)
-        .serve(grpc_addr);
+    let (shutdown_tx, mut shutdown_rx_http) = tokio::sync::watch::channel(false);
+    let mut shutdown_rx_grpc = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        wait_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
 
-    tokio::try_join!(
+    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
+    let http_fut = axum::serve(http_listener, app).with_graceful_shutdown(async move {
+        let _ = shutdown_rx_http.changed().await;
+    });
+    let grpc_fut = tonic::transport::Server::builder()
+        .concurrency_limit_per_connection(256)
+        .timeout(Duration::from_secs(30))
+        .add_service(grpc_svc)
+        .serve_with_shutdown(grpc_addr, async move {
+            let _ = shutdown_rx_grpc.changed().await;
+        });
+
+    let serve_res = tokio::try_join!(
         async { http_fut.await.map_err(anyhow::Error::from) },
         async { grpc_fut.await.map_err(anyhow::Error::from) },
-    )?;
+    );
+    sidecar.shutdown_hooks(Duration::from_secs(5)).await;
+    serve_res?;
     Ok(())
 }

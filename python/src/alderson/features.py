@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
@@ -40,7 +41,7 @@ class EventContextMeta:
     """Optional event metadata attached to incoming telemetry."""
 
     entity_id: str = "anon"
-    ts: float = 0.0
+    ts: float = field(default_factory=time.time)
     surface: str = "auto"
     tenant_id: str = "default"
     target_id: str | None = None
@@ -54,6 +55,10 @@ class EventContextMeta:
     mcp_untrusted_arg_sink: bool = False
     mcp_secret_exfil_sink: bool = False
     mcp_schema_or_priv_drift: bool = False
+
+    def __post_init__(self) -> None:
+        if self.ts is None:
+            self.ts = time.time()
 
 
 _TARGET_POD_RE = re.compile(r"\bpod=([^\s|]+)")
@@ -215,9 +220,9 @@ class OnlineBaselineTracker:
                     vec[4] = 1.0
                 if "ssrf:" in joined:
                     vec[5] = 1.0
-                if "nosql:" in joined or "ldap:" in joined or "proto:" in joined:
+                if any(tok in joined for tok in ("nosql:", "ldap:", "proto:", "protocol:", "scanner:", "graphql:")):
                     vec[6] = 1.0
-                if "crlf:" in joined or "evasion:" in joined:
+                if any(tok in joined for tok in ("crlf_mail:", "crlf:", "evasion:")):
                     vec[7] = 1.0
 
         ent = self._entities.get(meta.entity_id)

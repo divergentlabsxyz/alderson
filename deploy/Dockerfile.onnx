@@ -9,9 +9,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY python /app/python
-RUN pip install --no-cache-dir /app/python
+RUN pip install --no-cache-dir /app/python \
+    && groupadd --system alderson \
+    && useradd --system --gid alderson --home-dir /app --shell /usr/sbin/nologin alderson \
+    && chown -R alderson:alderson /app
 
 EXPOSE 8080
+
+USER alderson
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')" || exit 1

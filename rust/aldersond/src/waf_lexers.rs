@@ -37,7 +37,8 @@ pub fn decode_html_entities(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'&' {
             let rem = &input[i..];
-            if let Some(semi) = rem.find(';') {
+            let max_scan = floor_char_boundary(rem, rem.len().min(12));
+            if let Some(semi) = rem[..max_scan].find(';') {
                 if semi > 1 && semi <= 10 {
                     let ent = &rem[1..semi];
                     let decoded_ch: Option<char> = match ent.to_ascii_lowercase().as_str() {
@@ -272,7 +273,9 @@ pub fn deobfuscate_js(input: &str) -> String {
                 }
                 // \u{H+}
                 if nxt == b'u' && i + 2 < bytes.len() && bytes[i + 2] == b'{' {
-                    if let Some(end_rel) = s[i + 3..].find('}') {
+                    let rem_u = &s[i + 3..];
+                    let max_u = floor_char_boundary(rem_u, rem_u.len().min(8));
+                    if let Some(end_rel) = rem_u[..max_u].find('}') {
                         if (1..=6).contains(&end_rel)
                             && bytes[i + 3..i + 3 + end_rel]
                                 .iter()
@@ -648,46 +651,150 @@ pub fn extract_safe_base64_peeks(text: &str, raw_text: &str) -> Vec<String> {
 // 2. Binary Body Guard & HTTP Canonicalization Helpers
 // ---------------------------------------------------------------------------
 
+fn has_true_binary_magic(b: &[u8]) -> bool {
+    b.starts_with(&[0x1f, 0x8b]) // raw gzip
+        || b.starts_with(&[0x1f, 0xef, 0xbf, 0xbd, 0x08]) // UTF-8 lossy-decoded gzip (\x1f\u{FFFD}\x08)
+        || b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) // PNG
+        || b.starts_with(&[0xef, 0xbf, 0xbd, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) // lossy PNG
+        || b.starts_with(&[0xff, 0xd8, 0xff]) // JPEG
+        || b.starts_with(b"GIF87a")
+        || b.starts_with(b"GIF89a")
+        || b.starts_with(b"%PDF-")
+        || b.starts_with(&[b'P', b'K', 0x03, 0x04]) // ZIP/JAR/DOCX
+        || b.starts_with(&[0x00, b'a', b's', b'm']) // WASM
+        || b.starts_with(&[0x7f, b'E', b'L', b'F']) // ELF
+        || b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) // zstd
+}
+
 pub fn is_binary_http_body(body: &str, content_type: &str, content_encoding: &str) -> bool {
     if body.is_empty() {
         return false;
     }
-    let ct = content_type.to_ascii_lowercase();
-    let ce = content_encoding.to_ascii_lowercase();
-    if ce.contains("gzip") || ce.contains("br") || ce.contains("deflate") || ce.contains("zstd") {
+    let raw_bytes = body.as_bytes();
+    if has_true_binary_magic(raw_bytes) {
         return true;
     }
-    if ct.contains("protobuf")
-        || ct.contains("octet-stream")
-        || ct.contains("grpc")
-        || ct.starts_with("image/")
-        || ct.starts_with("video/")
-        || ct.starts_with("audio/")
-        || ct.starts_with("font/")
-        || ct.contains("application/zip")
-        || ct.contains("application/gzip")
-        || ct.contains("application/pdf")
-        || ct.contains("application/wasm")
-    {
-        return true;
-    }
-    let sample_end = floor_char_boundary(body, body.len().min(512));
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ce_low = content_encoding.trim().to_ascii_lowercase();
+    let has_compressed_ce = ce_low.contains("gzip")
+        || ce_low.contains("deflate")
+        || ce_low.contains("br")
+        || ce_low.contains("zstd");
+    let declared_binary = has_compressed_ce
+        || (!media_type.contains("xml")
+            && !media_type.contains("svg")
+            && (matches!(
+                media_type.as_str(),
+                "application/x-protobuf"
+                    | "application/protobuf"
+                    | "application/grpc"
+                    | "application/grpc+proto"
+                    | "application/octet-stream"
+                    | "application/zip"
+                    | "application/gzip"
+                    | "application/pdf"
+                    | "application/wasm"
+            ) || media_type.starts_with("image/")
+                || media_type.starts_with("video/")
+                || media_type.starts_with("audio/")
+                || media_type.starts_with("font/")));
+
+    let sample_end = floor_char_boundary(body, body.len().min(4096));
     let sample = &body[..sample_end];
-    if sample.len() >= 24 {
-        let mut bad = 0usize;
-        let mut total = 0usize;
-        for ch in sample.chars() {
-            total += 1;
-            let cp = ch as u32;
-            if ch == '\u{FFFD}' || (cp < 0x20 && !matches!(cp, 0x09 | 0x0A | 0x0D)) {
-                bad += 1;
-            }
-        }
-        if total > 0 && (bad as f64) / (total as f64) > 0.08 {
-            return true;
+    let trimmed = sample.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('<') {
+        return false;
+    }
+    let mut ctrl = 0usize;
+    let mut fffd = 0usize;
+    let mut total = 0usize;
+    for ch in sample.chars() {
+        total += 1;
+        let cp = ch as u32;
+        if ch == '\u{FFFD}' {
+            fffd += 1;
+        } else if cp < 0x20 && !matches!(cp, 0x09 | 0x0A | 0x0D) {
+            ctrl += 1;
         }
     }
-    false
+    if total == 0 {
+        return false;
+    }
+    let ctrl_ratio = (ctrl as f64) / (total as f64);
+    let non_print_ratio = ((ctrl + fffd) as f64) / (total as f64);
+    (declared_binary && (ctrl >= 2 || non_print_ratio >= 0.02))
+        || (ctrl >= 12 && ctrl_ratio >= 0.15)
+        || (ctrl >= 8 && non_print_ratio >= 0.15)
+}
+
+pub fn normalize_rfc3986_safe_path(p: &str) -> String {
+    if !p.contains("..") || p.contains('\\') {
+        return p.to_string();
+    }
+    let mut depth: i32 = 0;
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            depth -= 1;
+            if depth < 0 {
+                return p.to_string();
+            }
+            segs.pop();
+        } else {
+            depth += 1;
+            segs.push(seg);
+        }
+    }
+    let mut norm = format!("/{}", segs.join("/"));
+    if p.ends_with('/') && !norm.ends_with('/') {
+        norm.push('/');
+    }
+    let low = norm.to_ascii_lowercase();
+    if low.contains("/etc/")
+        || low.contains("/proc/")
+        || low.contains("/windows/")
+        || low.contains("win.ini")
+        || low.contains("boot.ini")
+        || low.contains(".env")
+        || low.contains(".git/")
+        || low.contains(".ssh/")
+        || low.contains("wp-config")
+        || low.contains("web.config")
+        || low.contains("passwd")
+        || low.contains("shadow")
+    {
+        return p.to_string();
+    }
+    norm
+}
+
+pub fn normalize_url_part_neural(part: &str) -> String {
+    let slim = collapse_padding_runs(part);
+    let mut s = if has_percent_hex(&slim) {
+        url_decode_twice(&slim)
+    } else {
+        slim
+    };
+    if s.contains("&#") || s.contains("&lt;") || s.contains("&gt;") || s.contains("&apos;") || s.contains("&quot;") {
+        s = decode_html_entities(&s);
+    }
+    if s.contains('\\') && (s.contains("\\u") || s.contains("\\U") || s.contains("\\x")) {
+        s = deobfuscate_js(&s);
+    }
+    s = s
+        .replace("\r\n", " <crlf> ")
+        .replace(['\n', '\r'], " <crlf> ")
+        .replace('\0', "<nul>")
+        .replace('\u{FFFD}', "<bad_utf8>");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn has_percent_hex(s: &str) -> bool {
@@ -702,6 +809,7 @@ fn has_percent_hex(s: &str) -> bool {
     false
 }
 
+#[allow(dead_code)]
 pub fn normalize_url_part(part: &str) -> String {
     let slim = collapse_padding_runs(part);
     let mut s = url_decode_twice(&slim);
@@ -807,7 +915,6 @@ const FASTPATH_SAFE_CUSTOM_HEADERS: &[&str] = &[
     "sec-ch-ua-platform-version",
     "x-forwarded-for",
     "x-forwarded-proto",
-    "x-forwarded-host",
     "x-real-ip",
     "x-request-id",
     "x-correlation-id",
@@ -1109,18 +1216,31 @@ pub fn is_strictly_safe_http_fastpath(raw: &str, http_status: Option<u16>) -> bo
         return false;
     }
     let uri_low = uri.to_ascii_lowercase();
+    let uri_norm = uri_low.replace("%20", " ").replace('+', " ");
     if uri_low.contains("://")
+        || uri_low.contains("///")
+        || uri_low.contains("__proto__")
+        || uri_low.contains("prototype")
         || uri_low.contains("localhost")
         || uri_low.contains("127.0.0.")
+        || uri_low.contains("127.1")
+        || uri_low.contains("0.0.0.0")
         || uri_low.contains("169.254.")
-        || uri_low.contains("select+")
-        || uri_low.contains("union+")
-        || uri_low.contains("select%20")
-        || uri_low.contains("union%20")
-        || uri_low.contains("+or+")
-        || uri_low.contains("+and+")
-        || uri_low.contains("%20or%20")
-        || uri_low.contains("%20and%20")
+        || uri_low.contains("metadata.google.internal")
+        || uri_low.contains("100.100.100.200")
+        || uri_low.contains("fd00:ec2::254")
+        || uri_low.contains("%e5%98%8a")
+        || uri_low.contains("%e5%98%8d")
+        || uri_low.contains("%f0%80")
+        || uri_norm.contains("select ")
+        || uri_norm.contains("union ")
+        || uri_norm.contains(" or ")
+        || uri_norm.contains(" and ")
+        || uri_norm.contains(" xor ")
+        || uri_norm.contains("order by")
+        || uri_norm.contains("group by")
+        || uri_norm.contains(" having ")
+        || uri_norm.contains(" between ")
         || uri_low.contains("bcc:")
         || uri_low.contains("cc:")
         || uri_low.contains("to:")
@@ -1167,18 +1287,20 @@ pub fn is_strictly_safe_http_fastpath(raw: &str, http_status: Option<u16>) -> bo
     }
     for tok in FASTPATH_SENSITIVE_PATH_TOKENS {
         if uri_low.contains(tok) {
-            if *tok == "/." && uri_low.contains("/.well-known/") {
+            if *tok == "/."
+                && uri_low.starts_with("/.well-known/")
+                && !uri_low["/.well-known/".len()..].contains("/.")
+            {
                 continue;
             }
             return false;
         }
     }
 
-    // Inspect headers & ensure strictly empty body (or verified binary protobuf/gzip body on POST)
+    // Inspect headers & ensure strictly empty body (non-empty POST bodies go through full pipeline!)
     let mut in_body = false;
-    let mut ct_val = "";
-    let mut ce_val = "";
-    let mut body_buf = String::new();
+    let mut cl_count = 0usize;
+    let mut body_non_empty = false;
     for ln in lines {
         let ls = ln.trim();
         if !in_body {
@@ -1190,18 +1312,17 @@ pub fn is_strictly_safe_http_fastpath(raw: &str, http_status: Option<u16>) -> bo
                 Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim()),
                 None => return false,
             };
-            if hn == "content-type" {
-                ct_val = hv;
-            } else if hn == "content-encoding" {
-                ce_val = hv;
+            if hn == "content-length" {
+                cl_count += 1;
+                if cl_count > 1 {
+                    return false;
+                }
             }
             if !FASTPATH_SAFE_CUSTOM_HEADERS.contains(&hn.as_str()) {
-                // Allow strictly inert short token headers (e.g. `is_xhr: 1`, `server-version: 1.2`,
-                // `x-zse-93: 101_3_3.0`) ONLY when name is not security-sensitive and value is pure
-                // `[A-Za-z0-9._-]{1,64}` with zero `..` and zero decodable Base64 text!
                 let sensitive_hdr = matches!(
                     hn.as_str(),
                     "transfer-encoding"
+                        | "content-encoding"
                         | "next-action"
                         | "authorization"
                         | "proxy-authorization"
@@ -1240,15 +1361,54 @@ pub fn is_strictly_safe_http_fastpath(raw: &str, http_status: Option<u16>) -> bo
             if has_header_attack_meta(hv) {
                 return false;
             }
-            if hn == "user-agent" && !hv.is_empty() {
-                // Reject any OWASP CRS 913100 offensive scanner/fuzzer token, `(compatible;` bot/scanner UA,
-                // or Base64 payload even if prefixed with `Mozilla/5.0 (`!
-                let hvl_ua = hv.to_ascii_lowercase();
-                if has_scanner_ua_token(hv) || hvl_ua.contains("compatible;") || contains_potential_b64_blob(hv) {
+            if matches!(hn.as_str(), "host" | "x-forwarded-for" | "x-real-ip") {
+                let hvl_ip = hv.to_ascii_lowercase();
+                if hv.len() > 256
+                    || hvl_ip.contains("metadata.google")
+                    || hvl_ip.contains("169.254.")
+                    || !hv.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b',' | b' '))
+                {
                     return false;
                 }
-                // Only standard browser or known benign HTTP library User-Agents qualify for Stage-0 fast-path;
-                // all unknown/scanner/attack User-Agents go through full Stage-1 + Stage-2 inspection!
+            } else if !matches!(
+                hn.as_str(),
+                "user-agent"
+                    | "cookie"
+                    | "referer"
+                    | "accept"
+                    | "accept-language"
+                    | "accept-encoding"
+                    | "accept-charset"
+                    | "content-type"
+                    | "cache-control"
+                    | "sec-ch-ua"
+                    | "sec-ch-ua-full-version-list"
+                    | "sec-ch-ua-platform"
+                    | "if-none-match"
+                    | "if-modified-since"
+                    | "date"
+                    | "origin"
+            ) && hv.bytes().any(|b| matches!(b, b';' | b'(' | b')' | b'*' | b'&' | b'#' | b'='))
+            {
+                return false;
+            }
+            if hn == "user-agent" && !hv.is_empty() {
+                let hvl_ua = hv.to_ascii_lowercase();
+                if has_scanner_ua_token(hv)
+                    || hvl_ua.contains("compatible;")
+                    || hv.contains("&&")
+                    || hv.contains("||")
+                    || hv.contains('#')
+                    || hv.contains(";id")
+                    || hv.contains(";sh")
+                    || hv.contains(";bash")
+                    || hv.contains(";cat")
+                    || hv.contains(";curl")
+                    || hv.contains(";wget")
+                    || contains_potential_b64_blob(hv)
+                {
+                    return false;
+                }
                 let safe_ua = (hv.starts_with("Mozilla/5.0 (")
                     && (hv.contains("AppleWebKit/") || hv.contains("Gecko/") || hv.contains("Trident/")))
                     || hv.starts_with("Dalvik/")
@@ -1261,7 +1421,6 @@ pub fn is_strictly_safe_http_fastpath(raw: &str, http_status: Option<u16>) -> bo
                 }
             }
             if hn == "cookie" {
-                // Ensure every cookie pair is purely safe token=value (no Base64 payload blobs!)
                 for pair in hv.split(';') {
                     let ps = pair.trim();
                     if ps.is_empty() {
@@ -1311,22 +1470,11 @@ pub fn is_strictly_safe_http_fastpath(raw: &str, http_status: Option<u16>) -> bo
                 }
             }
         } else if !ls.is_empty() {
-            if !is_post {
-                return false;
-            }
-            if body_buf.len() < 512 {
-                if !body_buf.is_empty() {
-                    body_buf.push('\n');
-                }
-                body_buf.push_str(ls);
-            }
+            body_non_empty = true;
+            break;
         }
     }
-    if is_post {
-        // POST can ONLY take fast-path if body is strictly empty OR verified binary (protobuf/gzip/octet-stream)
-        return body_buf.is_empty() || is_binary_http_body(&body_buf, ct_val, ce_val);
-    }
-    true
+    !body_non_empty
 }
 
 // ---------------------------------------------------------------------------
@@ -1922,13 +2070,13 @@ impl WafLexers {
             || text.contains("Date("))
             && self.nosql_re.is_match(tb)
         {
-            flags[0] = 1.0;
+            flags[6] = 1.0;
             hits.push("nosql:operator_injection".to_string());
         }
         if (text.contains('(') || text.contains(')') || text.contains("//"))
             && self.ldap_re.is_match(tb)
         {
-            flags[0] = 1.0;
+            flags[6] = 1.0;
             hits.push("ldap:filter_injection".to_string());
         }
         if let Some(h) = self.check_ssrf(text) {
@@ -1988,7 +2136,7 @@ impl WafLexers {
                         .map(|eh| self.mail_inj.is_match(eh.as_bytes()))
                         .unwrap_or(false)))
         {
-            flags[6] = 1.0;
+            flags[7] = 1.0;
             hits.push("crlf_mail:header_injection".to_string());
         }
         if self.open_redirect.is_match(no_hdr.as_bytes()) {
@@ -2047,7 +2195,17 @@ impl WafLexers {
             text
         };
         let hdr_flat = hdr_src.replace("\r\n", " ").replace('\n', " ");
-        if self.smuggling_re.is_match(hdr_flat.as_bytes()) {
+        let dup_cl = hdr_src
+            .lines()
+            .skip(1)
+            .filter(|ln| {
+                ln.split_once(':')
+                    .map(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .unwrap_or(false)
+            })
+            .count()
+            > 1;
+        if dup_cl || self.smuggling_re.is_match(hdr_flat.as_bytes()) {
             flags[6] = 1.0;
             hits.push("protocol:http_request_smuggling".to_string());
         }
@@ -2065,7 +2223,12 @@ impl WafLexers {
         }
         self.sqli_referer_search
             .replace_all(text, |caps: &regex::Captures| {
-                let seg = caps.get(0).unwrap().as_str();
+                let full_seg = caps.get(0).unwrap().as_str();
+                let (seg, trailing) = if let Some(pos) = full_seg.find(" body=").or_else(|| full_seg.find(" hdr=")) {
+                    (&full_seg[..pos], &full_seg[pos..])
+                } else {
+                    (full_seg, "")
+                };
                 let q_part = seg
                     .split_once("?q=")
                     .or_else(|| seg.split_once("searchQuery="))
@@ -2073,46 +2236,31 @@ impl WafLexers {
                     .or_else(|| seg.split_once("q=site:"))
                     .map(|x| x.1)
                     .unwrap_or(seg);
-                let q_trim = q_part.trim_start();
                 let q_low = q_part.to_ascii_lowercase();
-                let has_sqli_union = q_low.contains("union select")
-                    && (q_low.contains(" from ")
-                        || q_low.contains(" null")
-                        || q_low.contains("@@")
-                        || q_low.contains("0x")
-                        || q_low.contains("concat(")
-                        || q_low.contains("version(")
-                        || q_low
-                            .split_once("union select")
-                            .map(|(_, rest)| {
-                                rest.trim_start()
-                                    .bytes()
-                                    .next()
-                                    .map(|b| b.is_ascii_digit() || matches!(b, b'*' | b'\'' | b'"' | b'('))
-                                    .unwrap_or(false)
-                            })
-                            .unwrap_or(false));
-                if q_trim.starts_with('\'')
-                    || q_trim.starts_with('"')
-                    || q_trim.starts_with('`')
+                let has_sqli_danger = q_part.bytes().any(|b| matches!(b, b'\'' | b'"' | b'`' | b';' | b'#'))
                     || q_part.contains("/*")
-                    || q_part.contains("-- ")
-                    || has_sqli_union
-                {
-                    return seg.to_string();
+                    || q_part.contains("--")
+                    || q_low.contains("union select")
+                    || q_low.contains("union all select")
+                    || q_low.contains("sleep(")
+                    || q_low.contains("pg_sleep(")
+                    || q_low.contains("benchmark(")
+                    || q_low.contains("waitfor ")
+                    || q_low.contains("extractvalue(");
+                if has_sqli_danger {
+                    return full_seg.to_string();
                 }
                 let has_non_ascii = q_part.chars().any(|c| (c as u32) > 127)
                     || q_part.contains("%E")
                     || q_part.contains("%e");
-                let low = q_part.to_ascii_lowercase();
                 if has_non_ascii
-                    || low.contains("site:")
+                    || q_low.contains("site:")
                     || seg.to_ascii_lowercase().contains("q=site:")
                     || q_part.split_whitespace().count() >= 4
                 {
-                    "Referer:/search?q=<search_query>".to_string()
+                    format!("Referer:/search?q=<search_query>{}", trailing)
                 } else {
-                    seg.to_string()
+                    full_seg.to_string()
                 }
             })
             .into_owned()
@@ -2127,6 +2275,37 @@ impl WafLexers {
         };
         if unescaped.contains("%u") || unescaped.contains("%U") {
             unescaped = decode_iis_percent_u(&unescaped);
+        }
+        if unescaped.contains('+') && unescaped.contains("query=") {
+            if let Some(q_pos) = unescaped.find("query=") {
+                let q_start = q_pos + 6;
+                let rest = &unescaped[q_start..];
+                let q_end = rest
+                    .find(" body=")
+                    .or_else(|| rest.find(" hdr="))
+                    .map(|o| q_start + o)
+                    .unwrap_or(unescaped.len());
+                let q_rep = unescaped[q_start..q_end].replace('+', " ");
+                unescaped.replace_range(q_start..q_end, &q_rep);
+            }
+        }
+        if unescaped.contains('+')
+            && unescaped.contains("body=")
+            && !unescaped.contains("body={")
+            && !unescaped.contains("body=[")
+        {
+            if let Some(b_pos) = unescaped.find("body=") {
+                let b_start = b_pos + 5;
+                let rest = &unescaped[b_start..];
+                let b_end = rest
+                    .find(" hdr=")
+                    .map(|o| b_start + o)
+                    .unwrap_or(unescaped.len());
+                if unescaped[b_start..b_end].contains('=') {
+                    let b_rep = unescaped[b_start..b_end].replace('+', " ");
+                    unescaped.replace_range(b_start..b_end, &b_rep);
+                }
+            }
         }
         let ub = unescaped.as_bytes();
         if let Some(tag) = sql_guard.check_sqli_syntax(&unescaped) {
@@ -2160,6 +2339,72 @@ impl WafLexers {
         }
 
         let mut hits = self.scan_non_sql_vectors(canon, raw, &mut flags);
+        let mut extra_hdrs = String::new();
+        if hits.is_empty() && !raw.is_empty() {
+            let hdr_blk = raw
+                .split("\r\n\r\n")
+                .next()
+                .unwrap_or(raw)
+                .split("\n\n")
+                .next()
+                .unwrap_or(raw);
+            for ln in hdr_blk.lines().skip(1).take(64) {
+                if extra_hdrs.len() >= 32_768 {
+                    break;
+                }
+                if let Some((hk, hv_raw)) = ln.split_once(':') {
+                    let hkl = hk.trim().to_ascii_lowercase();
+                    let hvs = hv_raw.trim();
+                    if hvs.is_empty() {
+                        continue;
+                    }
+                    let clearly_inert = hvs.len() <= 96
+                        && !hvs.contains("..")
+                        && !hvs.contains("${")
+                        && !hvs.contains("()")
+                        && hvs.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'.' | b'-' | b'_' | b'/' | b',' | b';' | b'=' | b' ' | b':' | b'+' | b'*')
+                        })
+                        && matches!(
+                            hkl.as_str(),
+                            "host" | "accept" | "accept-language" | "accept-encoding" | "connection" | "content-length" | "cache-control" | "sec-fetch-dest" | "sec-fetch-mode" | "sec-fetch-site"
+                        );
+                    if clearly_inert {
+                        continue;
+                    }
+                    // Normalize Referer/Origin scheme+domain identically to canonicalize() so
+                    // benign search-engine referrers (`Referer:/search?q=...`) are stripped cleanly!
+                    let val_for_norm: String = if (hkl == "referer" || hkl == "origin")
+                        && (hvs.to_ascii_lowercase().starts_with("http://")
+                            || hvs.to_ascii_lowercase().starts_with("https://"))
+                    {
+                        if let Some((_, after)) = hvs.split_once("://") {
+                            match after.split_once('/') {
+                                Some((_, rest)) if !rest.is_empty() => format!("/{}", rest),
+                                _ => continue,
+                            }
+                        } else {
+                            hvs.to_string()
+                        }
+                    } else {
+                        hvs.to_string()
+                    };
+                    if !extra_hdrs.is_empty() {
+                        extra_hdrs.push_str(" ; ");
+                    }
+                    let norm_v = normalize_header_val(truncate_utf8(&val_for_norm, 1024));
+                    extra_hdrs.push_str(hk.trim());
+                    extra_hdrs.push(':');
+                    extra_hdrs.push_str(&norm_v);
+                }
+            }
+            if !extra_hdrs.is_empty() {
+                let hdr_canon = format!("method=GET path=/ hdr={}", extra_hdrs);
+                let hdr_non_sql = self.scan_non_sql_vectors(&hdr_canon, "", &mut flags);
+                hits.extend(hdr_non_sql);
+            }
+        }
         let non_sql_hit = !hits.is_empty();
         let sql_in_prose = sql_guard.is_sql_in_prose_context(raw, canon, non_sql_hit, route_expected_prose);
 
@@ -2243,6 +2488,11 @@ impl WafLexers {
             if let Some(sqli_tag) = self.check_sqli_full(sql_guard, canon) {
                 flags[0] = 1.0;
                 hits.push(sqli_tag.to_string());
+            } else if hits.is_empty() && !extra_hdrs.is_empty() {
+                if let Some(sqli_h) = self.check_sqli_full(sql_guard, &extra_hdrs) {
+                    flags[0] = 1.0;
+                    hits.push(sqli_h.to_string());
+                }
             }
         }
 
@@ -2273,10 +2523,9 @@ impl WafLexers {
 /// Ultra-fast linear pre-screen for >900B HTTP bodies before running 25 full-body regexes.
 /// Returns `true` if ANY exploit metacharacter or case-insensitive attack anchor exists anywhere in `body`.
 fn body_has_any_lexical_trigger(body: &str) -> bool {
-    // Fast byte scan for single-byte triggers (`'`, `<`, `>`, `;`, `|`, `` ` ``, `$`, `%`, `\`, `(`)
     if body
         .bytes()
-        .any(|b| matches!(b, b'\'' | b'<' | b'>' | b';' | b'|' | b'`' | b'$' | b'%' | b'\\' | b'('))
+        .any(|b| matches!(b, b'\'' | b'<' | b'>' | b';' | b'|' | b'`' | b'$' | b'%' | b'\\' | b'(' | b'#'))
     {
         return true;
     }
@@ -2295,6 +2544,11 @@ fn body_has_any_lexical_trigger(body: &str) -> bool {
     let low = body.to_ascii_lowercase();
     low.contains("union")
         || low.contains("select")
+        || low.contains(" or ")
+        || low.contains(" and ")
+        || low.contains("having ")
+        || low.contains("order by")
+        || low.contains("between ")
         || low.contains("sleep(")
         || low.contains("benchmark(")
         || low.contains("waitfor")
@@ -2310,11 +2564,24 @@ fn body_has_any_lexical_trigger(body: &str) -> bool {
         || low.contains("child_process")
         || low.contains("java.lang")
         || low.contains("169.254.")
+        || low.contains("127.")
+        || low.contains("localhost")
+        || low.contains("metadata.google")
+        || low.contains("2130706433")
         || low.contains("gopher://")
+        || low.contains("dict://")
+        || low.contains("ldap://")
         || low.contains("/etc/")
+        || low.contains(".env")
+        || low.contains(".git")
+        || low.contains("web.config")
+        || low.contains("web-inf")
         || low.contains("win.ini")
         || low.contains("cmd.exe")
         || low.contains("powershell")
+        || low.contains("bcc:")
+        || low.contains("!!python")
+        || low.contains("this.")
         || low.contains("__schema")
 }
 
@@ -2451,6 +2718,9 @@ impl Stage1Prefilter {
             return Err(anyhow!("invalid stage1_prefilter magic in {:?}", path));
         }
         let dim = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        if dim == 0 || !dim.is_power_of_two() || dim > (1 << 24) {
+            return Err(anyhow!("invalid stage1_prefilter dim {} in {:?}", dim, path));
+        }
         let bias = f32::from_le_bytes(raw[8..12].try_into().unwrap());
         let file_thr = f32::from_le_bytes(raw[12..16].try_into().unwrap());
         if raw.len() != 16 + dim * 2 {

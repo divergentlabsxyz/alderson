@@ -27,9 +27,9 @@ static_resources:
                       transport_api_version: V3
                       failure_mode_allow: false
                       with_request_body:
-                        max_request_bytes: 4096
-                        allow_partial_message: true
-                        pack_as_bytes: false
+                        max_request_bytes: 65536
+                        allow_partial_message: false
+                        pack_as_bytes: true
                       grpc_service:
                         envoy_grpc:
                           cluster_name: alderson_authz_grpc

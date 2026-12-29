@@ -47,7 +47,7 @@ Units are shuffled with `seed = 42` within each of the six `(unit_type, gold_lab
 | `pair_timeline` / `malicious` | 5 |
 | `pair_timeline` / `mixed` | 1 |
 
-The decision threshold (`3.0`) is selected on the disjoint validation split to maximize `0.5 * Verdict F1 + 0.5 * Per-Flow F1`, without touching the test split.
+For the shipped v2 and v3 ONNX bundles, the default decision threshold is `0.0` (matching the manifest `default_threshold`). For the earlier split-trained v1 reference baseline, the threshold (`3.0`) was selected on the disjoint validation split to maximize `0.5 * Verdict F1 + 0.5 * Per-Flow F1`, without touching the test split.
 
 ### Protocol B: Leave-capture-out zero-shot OOD split
 

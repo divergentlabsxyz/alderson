@@ -2,6 +2,7 @@
 name = "aldersond"
 version = "3.0.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Alderson native Rust ONNX Runtime + Envoy ext_authz gRPC/HTTP streaming security sidecar"
 
 [dependencies]
