@@ -192,7 +192,7 @@ class AldersonDecision:
             "confidence_score": int(round(max(0.0, min(100.0, (1.0 - self.tail_p) * 100.0)))),
             "metadata": {
                 "version": "1.3.0",
-                "product": {"name": "Alderson", "vendor_name": "alderson", "version": "1.0.0"},
+                "product": {"name": "Alderson", "vendor_name": "alderson", "version": "3.0.0"},
                 "tenant_uid": self.tenant_id,
             },
             "finding_info": {

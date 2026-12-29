@@ -2,13 +2,11 @@
 
 This document describes the exact dataset construction, input schema, evaluation protocols, scoring formulas, and scope of the [SOCBench Detection](https://socbench.org) results reported for Alderson.
 
-## Important scope distinction
+## Scope
 
-The shipped multi-surface ONNX bundle on Hugging Face (`divergentlabs/alderson`) is trained for HTTP/WAF, Cloud/IAM, and Host/OS telemetry. It is **not** trained on NetFlow records and scores 0% attack recall when run zero-shot on raw SOCBench NetFlow JSON.
+Starting with Alderson v2 and v3, the shipped multi-surface ONNX bundle on Hugging Face (`divergentlabs/alderson`) includes NetFlow telemetry directly and can be evaluated out of the box with `evals/socbench_eval.py --mode onnx --bundle ./models/alderson/onnx --threshold 0.0`. The earlier v1 multi-surface bundle was not trained on NetFlow records and scored 0% attack recall zero-shot.
 
-The 99.6% balanced accuracy (0.996 Verdict F1, 0.994 Per-Flow F1) figure was produced by evaluating a **SOCBench-split NetFlow checkpoint** of the same compact encoder architecture trained strictly on the disjoint SOCBench training units (Protocol A below) and evaluated on the disjoint 1,205-unit test split.
-
-Both Protocol A (official-scale stratified split) and Protocol B (leave-capture-out zero-shot generalization to unseen malware captures and unseen benign networks) are reported below alongside simple non-neural baselines.
+On Protocol A (official-scale 1,205-unit disjoint test split), the shipped v3 ONNX bundle reaches 99.6% balanced accuracy (0.9962 Verdict F1, 0.9891 Per-Flow F1, 0 false positives across 543 benign units) in 24.1 seconds on CPU (20.0 ms per unit). Protocol B (leave-capture-out generalization to unseen malware captures and unseen benign networks) is reported below for the split-trained baseline reference alongside non-neural baselines.
 
 ## Dataset and unit construction
 
@@ -77,8 +75,9 @@ All metrics follow the official `socbench` `scoring.py` conventions:
 | Flow-count rule (`n_flows > 7`, unit-only) | 96.4% | 0.9704 | — | 93.9% | 655 / 33 / 7 / 510 |
 | TF-IDF + LogReg (split-trained) | 99.5% | 0.9947 | 0.9856 | 100.0% | 655 / 0 / 7 / 543 |
 | TF-IDF + LightGBM (split-trained) | 99.9% | 0.9992 | 0.9243 | 99.8% | 662 / 1 / 0 / 542 |
-| Alderson encoder (SOCBench Protocol A split) | 99.6% | 0.9962 | 0.9941 | 100.0% | 657 / 0 / 5 / 543 |
-| Shipped multi-surface `encoder.onnx` (zero-shot) | 50.0% | 0.0000 | 0.5000 | 100.0% | Not trained on NetFlow |
+| Alderson v3 shipped `encoder.onnx` (20.0 ms/unit) | 99.6% | 0.9962 | 0.9891 | 100.0% | 657 / 0 / 5 / 543 |
+| Alderson v2 shipped `encoder.onnx` (164.8 ms/unit) | 99.7% | 0.9970 | 0.9875 | 100.0% | 658 / 0 / 4 / 543 |
+| Alderson v1 shipped `encoder.onnx` (zero-shot) | 50.0% | 0.0000 | 0.5000 | 100.0% | Not trained on NetFlow |
 
 ### Protocol B (1,079 unseen-capture OOD test units)
 
@@ -87,7 +86,7 @@ All metrics follow the official `socbench` `scoring.py` conventions:
 | Flow-count rule (`n_flows > 7`, unit-only) | 96.0% | 0.9643 | — | 94.0% | 567 / 30 / 12 / 470 |
 | TF-IDF + LogReg (leave-capture-out) | 59.5% | 0.3193 | 0.4768 | 100.0% | 110 / 0 / 469 / 500 |
 | TF-IDF + LightGBM (leave-capture-out) | 92.2% | 0.9157 | 0.7526 | 100.0% | 489 / 0 / 90 / 500 |
-| Alderson encoder (SOCBench Protocol B split) | 75.3% | 0.6720 | 0.6271 | 100.0% | 293 / 0 / 286 / 500 |
+| Alderson v1 encoder (SOCBench Protocol B split) | 75.3% | 0.6720 | 0.6271 | 100.0% | 293 / 0 / 286 / 500 |
 
 ## Reproducing the evaluation
 

@@ -39,7 +39,7 @@ const PROSE_STOPWORDS: &[&str] = &[
     "which", "who", "only", "very", "still", "already", "then", "too", "but", "so", "have",
     "has", "had", "some", "any", "more", "most", "into", "over", "under", "while", "since",
     "once", "ran", "saw", "got", "looks", "seems", "works", "worked", "generated", "returns",
-    "returned", "rows", "staging", "production", "clean",
+    "returned", "rows", "staging", "production", "clean", "between",
 ];
 
 const PROSE_DOC_CONTEXT_WORDS: &[&str] = &[
@@ -691,6 +691,10 @@ mod tests {
             (
                 "POST /api/articles HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"SELECT * FROM users UNION SELECT * FROM admins; DROP TABLE sessions;\"}",
                 true,
+            ),
+            (
+                "GET /search?keyword=difference+between+union+select+and+union+all+select+in+sql HTTP/1.1",
+                false,
             ),
         ];
 

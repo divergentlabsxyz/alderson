@@ -75,6 +75,7 @@ def test_inline_syntax_verifier_blocks_exploits_and_allows_prose() -> None:
         "POST /comments HTTP/1.1\nContent-Type: text/plain\n\nChecked the draft; update the ticket before noon.",
         "GET /search?q=postgresql+union+select+example HTTP/1.1",
         "GET /search?q=how+to+use+select+*+from+users+in+postgres HTTP/1.1",
+        "GET /search?keyword=difference+between+union+select+and+union+all+select+in+sql HTTP/1.1",
         "POST /api/forum/reply HTTP/1.1\nContent-Type: application/json\n\n{\"message\": \"In PostgreSQL, UNION ALL SELECT is faster than UNION SELECT because it skips deduplication.\"}",
         "POST /api/issues/123/comments HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"Here is the migration query:\\n```sql\\nSELECT id, email FROM accounts WHERE active = true;\\n```\"}",
         "POST /api/blog/drafts HTTP/1.1\nContent-Type: application/json\n\n{\"content\": \"Classic SQL injection examples like ' OR 1=1-- happen when you concatenate strings instead of using prepared statements.\"}",

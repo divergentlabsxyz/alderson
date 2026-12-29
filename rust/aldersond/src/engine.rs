@@ -176,7 +176,7 @@ impl ScoreDecision {
             "action": self.tier,
             "metadata": {
                 "version": "1.3.0",
-                "product": {"name": "Alderson", "vendor_name": "alderson", "version": "1.0.0"},
+                "product": {"name": "Alderson", "vendor_name": "alderson", "version": env!("CARGO_PKG_VERSION")},
                 "tenant_uid": self.tenant_id,
             },
             "finding_info": {
