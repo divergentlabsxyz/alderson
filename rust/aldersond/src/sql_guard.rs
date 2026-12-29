@@ -47,14 +47,16 @@ const PROSE_DOC_CONTEXT_WORDS: &[&str] = &[
     "prevent", "vulnerability", "tutorial", "documentation", "docs", "guide", "audit", "report",
     "note", "avoid", "never", "careful", "syntax", "query", "queries", "migration", "postgres",
     "postgresql", "mysql", "sqlite", "sql", "psql", "database", "faster", "slow", "deduplication",
-    "concatenate", "statements", "rejected", "properly", "classic", "explain",
+    "concatenate", "statements", "rejected", "properly", "classic", "explain", "difference",
+    "versus", "compare",
 ];
 
 const SQL_KEYWORDS_FOR_PROSE: &[&str] = &[
     "select", "union", "from", "where", "and", "or", "xor", "drop", "delete", "insert", "into",
     "update", "set", "table", "database", "schema", "order", "group", "having", "limit", "join",
     "all", "distinct", "null", "true", "false", "sleep", "pg_sleep", "benchmark", "waitfor",
-    "delay", "exec", "execute", "declare", "asc", "desc", "count",
+    "delay", "exec", "execute", "declare", "asc", "desc", "count", "between", "as", "like",
+    "case", "when", "then", "else", "end", "exists",
 ];
 
 pub struct SqlGuard {
@@ -82,7 +84,7 @@ impl SqlGuard {
     pub fn new() -> Self {
         Self {
             union_select_re: re_ascii(
-                r"(?i)(?:(?:['\x22`)\d;=]|\*/)\s*\bunion\b(?:\s|/\*.*?\*/|\+)+(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?(?:\(\s*)?\bselect\b|\bunion\b(?:\s|/\*.*?\*/|\+)+(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?(?:\(\s*)?\bselect\b(?:\s|/\*.*?\*/|\+)+(?:\*|\bnull\b|\d+|@@|['\x22`(]|0x|[a-z_]\w*\s*,|[a-z_]\w*(?:\.[a-z_]\w*)?\s+\bfrom\b))",
+                r"(?i)(?:(?:['\x22`)\d;=]|\*/)\s*\bunion\b(?:\s|/\*.*?\*/|\+|\()+?(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?(?:\(\s*)?\bselect\b|\bunion\b(?:\s|/\*.*?\*/|\+)+(?:all(?:\s|/\*.*?\*/|\+)+)?(?:distinct(?:\s|/\*.*?\*/|\+)+)?(?:\(\s*)?\bselect\b(?:\s|/\*.*?\*/|\+)+(?:\*|\bnull\b|\d+|@@|['\x22`(]|0x|[a-z_]\w*\s*,|[a-z_]\w*(?:\.[a-z_]\w*)?\s+\bfrom\b))",
             ),
             select_word_re: re_ascii(r"(?i)\bselect\b"),
             select_from_re: Regex::new(
@@ -96,21 +98,21 @@ impl SqlGuard {
                 r"(?i)(?:\b(?:pg_sleep|sleep|benchmark|extractvalue|updatexml|load_file|group_concat|concat_ws)\s*\(|\bwaitfor\s+delay\b|\binto\s+(?:out|dump)file\s+['\x22]|\b(?:from|join)\s+(?:information_schema\.[a-z_]+|sys\.tables|sysobjects)\b|\b(?:xp_cmdshell|utl_inaddr|dbms_pipe)\b|\bversion\s*\(\s*\)|@@(?:version|datadir)\b|\bchar\s*\(\s*\d{2,3}\s*,)",
             ),
             tautology_re: re_ascii(
-                r"(?i)(?:['\x22`\)]\s*(?:or|and|xor|\|\||&&)\s*(?:\d+\s*(?:=|!=|<>|<|>)\s*\d+|['\x22`]\w*['\x22`]\s*(?:=|!=|<>|\blike\b|\brlike\b)\s*['\x22`]?\w*['\x22`]?|\w+\s*=\s*\w+|(?:true|1)\b(?:\s*(?:--|\#|/\*|\)|;|$|&))|not\s+false\b)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\x22]\w*['\x22]\s*=\s*['\x22]?\w*['\x22]?)|['\x22`]\s*(?:--(?:\s|$|\+|%20)|/\*.*?\*/)|\b(?:order|group)\s+by\s+\d{1,3}\s*(?:--|\#|/\*|$)|\bhaving\s+\d+\s*=\s*\d+|\bwaitfor\s+delay\s+['\x22]\d)",
+                r"(?i)(?:['\x22`\)]\s*(?:or|and|xor|\|\||&&)\s*(?:\d+\s*(?:=|!=|<>|<|>)\s*\d+|\d+\s+between\s+\d+\s+and\s+\d+|['\x22`]\w*['\x22`]\s*(?:=|!=|<>|\blike\b|\brlike\b)\s*['\x22`]?\w*['\x22`]?|\w+\s*=\s*\w+|(?:true|1)\b(?:\s*(?:--|\#|/\*|\)|;|$|&))|not\s+false\b)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|\d+\s+between\s+\d+\s+and\s+\d+|['\x22]\w*['\x22]\s*=\s*['\x22]?\w*['\x22]?)|['\x22`]\s*(?:--(?:\s|$|\+|%20)|#(?:\s|$|&)|/\*.*?\*/)|\b(?:order|group)\s+by\s+\d{1,3}\s*(?:--|\#|/\*|$)|\bhaving\s+\d+\s*=\s*\d+|\bwaitfor\s+delay\s+['\x22]\d)",
             ),
             comment_obf_re: re_ascii(
                 r"(?i)(?:/\*!\d*\s*(?:select|union|and|or|from|where|sleep)\b|\b(?:select|union|and|or)\s*/\*.*?\*/\s*(?:select|from|\d))",
             ),
             breakout_re: Regex::new(
-                r"(?i)(?:['\x22`]\s*(?:(?:or|and|xor|union)\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\x22]\w+['\x22]\s*=\s*['\x22]\w+['\x22])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*)",
+                r"(?i)(?:['\x22`]\s*(?:(?:or|and|xor|union)\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|\d+\s+between\s+\d+\s+and\s+\d+|['\x22]\w*['\x22]\s*=\s*['\x22]\w*['\x22])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*|\s#\s|\bcase\s+when\b|\bsqlite_master\b)",
             )
             .unwrap(),
             leading_breakout_re: Regex::new(
-                r"(?i)^\s*(?:['\x22`]|(?:\d+\s*['\x22`])|;\s*(?:drop|select|delete|insert|update|exec|waitfor))",
+                r"(?i)^\s*(?:['\x22`]|(?:\d+\s*['\x22`])|(?:\d+\s+(?:union|or|and|xor|order\s+by|group\s+by|having)\b)|;\s*(?:drop|select|delete|insert|update|exec|waitfor))",
             )
             .unwrap(),
             sql_signal_re: re_ascii(
-                r"(?i)(?:\bselect\b.{1,80}\bfrom\b|\bunion\b(?:\s+all)?\s+\bselect\b|\bdrop\s+table\b|\binsert\s+into\b|\bupdate\s+[a-z_]\w*\s+set\b|\bdelete\s+from\b|\b(?:create|alter|truncate)\s+table\b|\binformation_schema\b|\border\s+by\b|\bgroup\s+by\b)",
+                r"(?i)(?:\bselect\b.{1,80}\bfrom\b|\bunion\b(?:\s+all)?\s+\bselect\b|\bdrop\s+table\b|\binsert\s+into\b|\bupdate\s+[a-z_]\w*\s+set\b|\bdelete\s+from\b|\b(?:create|alter|truncate)\s+table\b|\binformation_schema\b|\bsqlite_master\b|\bcase\s+when\b|\border\s+by\b|\bgroup\s+by\b|\bdeclare\s+@)",
             ),
             sql_pre_delim_re: Regex::new(r"(?i)(?:['\x22`;(=,]|\*/|\bunion(?:\s+all)?)\s*$").unwrap(),
             sql_clause_after_re: Regex::new(
@@ -134,12 +136,47 @@ impl SqlGuard {
 
     pub fn check_sqli_syntax(&self, decoded: &str) -> Option<&'static str> {
         let owned;
-        let decoded = if decoded.contains("\\n") || decoded.contains("\\r") || decoded.contains("\\t")
+        let decoded = if decoded.contains("\\n")
+            || decoded.contains("\\r")
+            || decoded.contains("\\t")
+            || (decoded.contains('+') && (decoded.contains("query=") || decoded.contains("body=")))
         {
-            owned = decoded
+            let mut s = decoded
                 .replace("\\n", " ")
                 .replace("\\r", " ")
                 .replace("\\t", " ");
+            if s.contains('+') && s.contains("query=") {
+                if let Some(q_pos) = s.find("query=") {
+                    let q_start = q_pos + 6;
+                    let rest = &s[q_start..];
+                    let q_end = rest
+                        .find(" body=")
+                        .or_else(|| rest.find(" hdr="))
+                        .map(|o| q_start + o)
+                        .unwrap_or(s.len());
+                    let q_rep = s[q_start..q_end].replace('+', " ");
+                    s.replace_range(q_start..q_end, &q_rep);
+                }
+            }
+            if s.contains('+')
+                && s.contains("body=")
+                && !s.contains("body={")
+                && !s.contains("body=[")
+            {
+                if let Some(b_pos) = s.find("body=") {
+                    let b_start = b_pos + 5;
+                    let rest = &s[b_start..];
+                    let b_end = rest
+                        .find(" hdr=")
+                        .map(|o| b_start + o)
+                        .unwrap_or(s.len());
+                    if s[b_start..b_end].contains('=') {
+                        let b_rep = s[b_start..b_end].replace('+', " ");
+                        s.replace_range(b_start..b_end, &b_rep);
+                    }
+                }
+            }
+            owned = s;
             owned.as_str()
         } else {
             decoded
@@ -260,18 +297,54 @@ impl SqlGuard {
         }
 
         if self.fenced_code_re.is_match(s) || self.inline_code_re.is_match(s) {
-            let outside1 = self.fenced_code_re.replace_all(s, " ");
-            let outside2 = self.inline_code_re.replace_all(&outside1, " ");
-            if !self.breakout_re.is_match(&outside2) {
-                let (p_cnt, stop_cnt, doc_cnt) = self.prose_word_stats(&outside2);
-                if p_cnt >= 3 && (stop_cnt >= 1 || doc_cnt >= 1) {
-                    return true;
+            let mut allow_strip = true;
+            // Disallow inline backtick smuggling (`' UNION SELECT ... -- `) when backtick span contains quote breakout!
+            for m in self.inline_code_re.find_iter(s) {
+                let inner = m.as_str().trim_matches('`');
+                if inner.trim_start().starts_with('\'')
+                    || inner.trim_start().starts_with('"')
+                    || inner.contains("--")
+                    || inner.contains("/*")
+                    || inner.contains('#')
+                {
+                    allow_strip = false;
+                    break;
+                }
+            }
+            if allow_strip {
+                let outside1 = self.fenced_code_re.replace_all(s, " ");
+                let outside2 = self.inline_code_re.replace_all(&outside1, " ");
+                if !self.breakout_re.is_match(&outside2) {
+                    let (p_cnt, stop_cnt, doc_cnt) = self.prose_word_stats(&outside2);
+                    if p_cnt >= 3 && (stop_cnt >= 1 || doc_cnt >= 1) {
+                        return true;
+                    }
                 }
             }
         }
 
-        // Natural-language CJK prose discussing SQL (e.g. search queries with `>= 6` CJK chars and ZERO
-        // ASCII quote/comment/semicolon SQLi break-out syntax).
+        if let Some(bm) = self.breakout_re.find(s) {
+            let before = &s[..bm.start()];
+            let after_raw = &s[bm.end()..];
+            // Strip `#` / `/*` comment tails from `after_raw`, and REQUIRE genuine SQL/doc framing
+            // strictly BEFORE the breakout (`b_doc >= 1`) so trailing `--` comment decoys can NEVER forge prose context!
+            let after = after_raw
+                .split("/*")
+                .next()
+                .unwrap_or(after_raw)
+                .split('#')
+                .next()
+                .unwrap_or(after_raw);
+            let (b_words, b_stop, b_doc) = self.prose_word_stats(before);
+            let (a_words, a_stop, _a_doc) = self.prose_word_stats(after);
+            return b_words >= 4
+                && (b_stop >= 1 || b_doc >= 1)
+                && b_doc >= 1
+                && a_words >= 3
+                && a_stop >= 1;
+        }
+
+        // Natural-language CJK prose discussing SQL (runs AFTER breakout_re and rejects `#` too!)
         let cjk_cnt = s
             .chars()
             .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
@@ -282,21 +355,10 @@ impl SqlGuard {
             && !s.contains('`')
             && !s.contains("--")
             && !s.contains("/*")
+            && !s.contains('#')
             && !s.contains(';')
         {
             return true;
-        }
-
-        if let Some(bm) = self.breakout_re.find(s) {
-            let before = &s[..bm.start()];
-            let after = &s[bm.end()..];
-            let (b_words, b_stop, b_doc) = self.prose_word_stats(before);
-            let (a_words, a_stop, a_doc) = self.prose_word_stats(after);
-            return b_words >= 4
-                && (b_stop >= 1 || b_doc >= 1)
-                && (b_doc >= 1 || a_doc >= 1)
-                && a_words >= 3
-                && a_stop >= 1;
         }
 
         let uncommented = s
@@ -305,9 +367,23 @@ impl SqlGuard {
             .unwrap_or(s)
             .split("/*")
             .next()
+            .unwrap_or(s)
+            .split('#')
+            .next()
             .unwrap_or(s);
+        // Reject unquoted SQL alias smuggling (`SELECT a AS the, b AS is FROM t`)
+        let low_u = uncommented.to_ascii_lowercase();
+        if low_u.contains(" as ") && (low_u.contains("union ") || low_u.contains(" from ")) && low_u.contains(',') {
+            return false;
+        }
         let (p_cnt, stop_cnt, doc_cnt) = self.prose_word_stats(uncommented);
-        p_cnt >= 4 && stop_cnt >= 2 && (p_cnt >= 6 || doc_cnt >= 1)
+        if p_cnt >= 4 && stop_cnt >= 2 && (p_cnt >= 6 || doc_cnt >= 1) {
+            return true;
+        }
+        // Clean English comparison queries (e.g. "difference between union select and union all select in sql")
+        // strictly require zero digits, zero `=`, zero quotes/comments, and >=2 doc words + >=1 stopword.
+        let no_digits_eq = !uncommented.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'=' | b'\'' | b'"' | b'`' | b';' | b'#'));
+        no_digits_eq && p_cnt >= 3 && stop_cnt >= 1 && doc_cnt >= 2
     }
 
     fn split_raw_http(&self, raw: &str) -> Option<(String, String, String, String)> {
@@ -357,12 +433,25 @@ impl SqlGuard {
         if query.is_empty() {
             return false;
         }
+        // Reject bare `&`-segments lacking `=` that carry SQL signals (closes key/bare-segment smuggling!)
+        for seg in query.split('&') {
+            if !seg.contains('=') && !seg.is_empty() {
+                let dec_seg = url_decode_twice(seg);
+                if self.contains_sql_signal(&dec_seg) {
+                    return false;
+                }
+            }
+        }
         let pairs = parse_form_pairs(query);
         if pairs.is_empty() {
             return false;
         }
         let mut found_sql = false;
         for (k, v) in pairs {
+            // Keys must never carry SQL signals!
+            if self.contains_sql_signal(&k) {
+                return false;
+            }
             if !self.contains_sql_signal(&v) {
                 continue;
             }
@@ -371,7 +460,7 @@ impl SqlGuard {
                 return false;
             }
             if self.leading_breakout_re.is_match(&v)
-                || v.bytes().any(|b| matches!(b, b'\'' | b'"' | b'`' | b';'))
+                || v.bytes().any(|b| matches!(b, b'\'' | b'"' | b'`' | b';' | b'#'))
                 || v.contains("--")
                 || v.contains("/*")
             {
@@ -395,13 +484,20 @@ impl SqlGuard {
             return false;
         }
 
-        if b.starts_with('{') && b.ends_with('}') && b.len() <= 65_536 {
+        if b.starts_with('{') {
+            // Never fall back to whole-body prose checking on JSON objects (even >64 KB or spoofed text/plain!)
+            if !b.ends_with('}') || b.len() > 65_536 || json_has_duplicate_keys(b) {
+                return false;
+            }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(b) {
                 if val.is_object() {
                     let mut leaves: Vec<(String, String)> = Vec::new();
                     collect_json_strings(&val, "", &mut leaves);
                     let mut found_sql = false;
                     for (k, v) in leaves {
+                        if self.contains_sql_signal(&k) {
+                            return false;
+                        }
                         if !self.contains_sql_signal(&v) {
                             continue;
                         }
@@ -416,6 +512,7 @@ impl SqlGuard {
                     return found_sql;
                 }
             }
+            return false;
         }
 
         if b.contains('=') && !b.contains('\n') && !b.starts_with('{') {
@@ -423,6 +520,9 @@ impl SqlGuard {
             if !pairs.is_empty() {
                 let mut found_sql = false;
                 for (k, v) in pairs {
+                    if self.contains_sql_signal(&k) {
+                        return false;
+                    }
                     if !self.contains_sql_signal(&v) {
                         continue;
                     }
@@ -462,7 +562,14 @@ impl SqlGuard {
         if let Some((path, query, headers_block, body)) = self.split_raw_http(raw) {
             let dec_path = url_decode_twice(&path);
             let dec_query = url_decode_twice(&query);
+            let dec_hdrs = url_decode_twice(&headers_block);
+            let dec_body = if body.contains('%') {
+                url_decode_twice(&body)
+            } else {
+                body.clone()
+            };
             if self.check_sqli_syntax(&dec_path).is_some()
+                || self.check_sqli_syntax(&dec_hdrs).is_some()
                 || self.check_sqli_syntax(&headers_block).is_some()
             {
                 return false;
@@ -471,7 +578,12 @@ impl SqlGuard {
                 if !self.query_is_non_breakout_search_prose(&query) {
                     return false;
                 }
-                if body.is_empty() || !self.contains_sql_signal(&body) {
+                if body.is_empty()
+                    || (!self.contains_sql_signal(&body)
+                        && !self.contains_sql_signal(&dec_body)
+                        && !body.contains("\\u0027")
+                        && !body.contains("\\u0022"))
+                {
                     return true;
                 }
             }
@@ -565,6 +677,76 @@ fn parse_form_pairs(s: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn json_has_duplicate_keys(raw: &str) -> bool {
+    // Fast linear scanner detecting duplicate keys inside any JSON object (blocks duplicate-key smuggling!)
+    use std::collections::HashSet;
+    let bytes = raw.as_bytes();
+    let mut stack: Vec<(bool, HashSet<String>)> = Vec::new(); // (is_object, seen_keys)
+    let mut expect_key = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'{' => {
+                stack.push((true, HashSet::new()));
+                expect_key = true;
+                i += 1;
+            }
+            b'[' => {
+                stack.push((false, HashSet::new()));
+                expect_key = false;
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                expect_key = false;
+                i += 1;
+            }
+            b',' => {
+                expect_key = stack.last().map(|x| x.0).unwrap_or(false);
+                i += 1;
+            }
+            b':' => {
+                expect_key = false;
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut esc = false;
+                while i < bytes.len() {
+                    if esc {
+                        esc = false;
+                    } else if bytes[i] == b'\\' {
+                        esc = true;
+                    } else if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i.min(bytes.len());
+                if expect_key {
+                    if let Some((true, set)) = stack.last_mut() {
+                        let k = raw[start..end].to_ascii_lowercase();
+                        if !set.insert(k) {
+                            return true;
+                        }
+                    }
+                    expect_key = false;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 fn collect_json_strings(val: &serde_json::Value, key: &str, out: &mut Vec<(String, String)>) {
@@ -691,6 +873,10 @@ mod tests {
             (
                 "POST /api/articles HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"SELECT * FROM users UNION SELECT * FROM admins; DROP TABLE sessions;\"}",
                 true,
+            ),
+            (
+                "GET /search?keyword=difference+between+union+select+and+union+all+select+in+sql HTTP/1.1",
+                false,
             ),
         ];
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import queue
@@ -19,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +31,74 @@ if TYPE_CHECKING:
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _VALID_FORMATS = {"ocsf", "decision", "slack", "pagerduty"}
+_SENSITIVE_HEADER_TOKENS = (
+    "auth",
+    "token",
+    "key",
+    "secret",
+    "cookie",
+    "pass",
+    "pwd",
+    "cred",
+    "session",
+    "sig",
+    "bearer",
+)
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "metadata.google.internal",
+        "metadata.goog",
+        "fd00:ec2::254",
+        "instance-data",
+    }
+)
+
+
+def _has_unresolved_env(value: str) -> bool:
+    return bool(_ENV_VAR_RE.search(value))
+
+
+def _is_blocked_metadata_host(host: str) -> bool:
+    h = host.strip().strip("[]").lower()
+    if h in _BLOCKED_METADATA_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip.is_link_local or str(ip) == "100.100.100.200"
+    return ip.is_link_local or str(ip) == "fd00:ec2::254"
+
+
+def redact_webhook_url(raw: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.scheme and parsed.hostname:
+            port_s = f":{parsed.port}" if parsed.port is not None else ""
+            return f"{parsed.scheme}://{parsed.hostname}{port_s}/<redacted>"
+    except Exception:
+        pass
+    return "<redacted>"
+
+
+def _escape_slack_mrkdwn(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _escape_prom_label(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({msg})", headers, fp)
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def expand_env_vars(value: str) -> str:
@@ -122,9 +192,14 @@ def format_payload(
     if norm == "decision":
         return decision.to_dict()
     if norm == "slack":
-        evidence = decision.syntax_evidence or "none"
+        evidence = _escape_slack_mrkdwn(decision.syntax_evidence or "none")
+        tier_s = _escape_slack_mrkdwn(decision.tier)
+        surf_s = _escape_slack_mrkdwn(decision.surface)
+        ent_s = _escape_slack_mrkdwn(decision.entity_id)
+        ten_s = _escape_slack_mrkdwn(decision.tenant_id)
+        tgt_s = _escape_slack_mrkdwn(decision.target_id)
         return {
-            "text": f"[Alderson] {decision.tier} on {decision.surface} (entity={decision.entity_id}, tenant={decision.tenant_id})",
+            "text": f"[Alderson] {tier_s} on {surf_s} (entity={ent_s}, tenant={ten_s})",
             "blocks": [
                 {
                     "type": "header",
@@ -133,10 +208,10 @@ def format_payload(
                 {
                     "type": "section",
                     "fields": [
-                        {"type": "mrkdwn", "text": f"*Tenant:*\n{decision.tenant_id}"},
-                        {"type": "mrkdwn", "text": f"*Entity:*\n{decision.entity_id}"},
-                        {"type": "mrkdwn", "text": f"*Surface:*\n{decision.surface}"},
-                        {"type": "mrkdwn", "text": f"*Target:*\n{decision.target_id}"},
+                        {"type": "mrkdwn", "text": f"*Tenant:*\n{ten_s}"},
+                        {"type": "mrkdwn", "text": f"*Entity:*\n{ent_s}"},
+                        {"type": "mrkdwn", "text": f"*Surface:*\n{surf_s}"},
+                        {"type": "mrkdwn", "text": f"*Target:*\n{tgt_s}"},
                         {"type": "mrkdwn", "text": f"*Score:*\n{decision.entity_score:.3f} ({decision.latency_ms:.2f} ms)"},
                         {"type": "mrkdwn", "text": f"*Evidence:*\n{evidence}"},
                     ],
@@ -249,11 +324,19 @@ class _BuiltinWorkerSlot:
             key = (decision.tenant_id, decision.entity_id, decision.tier)
             with self._lock:
                 prev = self._cooldowns.get(key)
-                if prev is not None and (decision.ts - prev) < self.cfg.cooldown_sec:
-                    self.stats.deduped += 1
-                    return False
+                if prev is not None:
+                    dt = decision.ts - prev
+                    if 0.0 <= dt < self.cfg.cooldown_sec:
+                        self.stats.deduped += 1
+                        return False
                 if len(self._cooldowns) >= 10_000:
-                    self._cooldowns.clear()
+                    now_ts = decision.ts
+                    win = self.cfg.cooldown_sec
+                    self._cooldowns = {k: ts for k, ts in self._cooldowns.items() if 0.0 <= (now_ts - ts) < win}
+                    if len(self._cooldowns) >= 10_000:
+                        oldest = sorted(self._cooldowns.items(), key=lambda kv: kv[1])[: len(self._cooldowns) // 2]
+                        for old_k, _ in oldest:
+                            self._cooldowns.pop(old_k, None)
                 self._cooldowns[key] = decision.ts
         try:
             self._q.put_nowait(decision)
@@ -301,24 +384,31 @@ class _BuiltinWorkerSlot:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         ts_str = str(int(time.time()))
 
-        headers: dict[str, str] = {
-            "Content-Type": "application/json",
-            "User-Agent": "alderson-python/1.0.0",
-            "X-Alderson-Event": "alert",
-            "X-Alderson-Tier": decision.tier,
-            "X-Alderson-Timestamp": ts_str,
-        }
+        headers: dict[str, str] = {}
+        for k, v in self.cfg.headers.items():
+            kl = k.lower()
+            if kl.startswith("x-alderson-") or kl == "content-type":
+                continue
+            headers[k] = v
+        headers.update(
+            {
+                "Content-Type": "application/json",
+                "User-Agent": "alderson-python/3.0.0",
+                "X-Alderson-Event": "alert",
+                "X-Alderson-Tier": decision.tier,
+                "X-Alderson-Timestamp": ts_str,
+            }
+        )
         if self.cfg.secret:
             signed = f"{ts_str}.".encode("ascii") + body
             headers["X-Alderson-Signature-256"] = f"sha256={hmac_sha256_hex(self.cfg.secret.encode('utf-8'), signed)}"
-        headers.update(self.cfg.headers)
 
         attempts = self.cfg.max_retries + 1
         for attempt in range(attempts):
             req = urllib.request.Request(self.cfg.url, data=body, headers=headers, method="POST")
             retryable = False
             try:
-                with urllib.request.urlopen(req, timeout=self.cfg.timeout_sec) as resp:
+                with _WEBHOOK_OPENER.open(req, timeout=self.cfg.timeout_sec) as resp:
                     if 200 <= resp.status < 300:
                         return True
                     retryable = resp.status == 429 or resp.status >= 500
@@ -396,9 +486,27 @@ class HookDispatcher:
             max_retries=max(0, int(cfg.max_retries)),
             cooldown_sec=max(0.0, float(cfg.cooldown_sec)),
         )
+        if resolved.secret and _has_unresolved_env(resolved.secret):
+            raise ValueError(f"Hook '{resolved.name}' secret contains unresolved environment variable placeholder")
+        if resolved.routing_key and _has_unresolved_env(resolved.routing_key):
+            raise ValueError(f"Hook '{resolved.name}' routing_key contains unresolved environment variable placeholder")
+        for hk, hv in resolved.headers.items():
+            if _has_unresolved_env(hv):
+                raise ValueError(f"Hook '{resolved.name}' header '{hk}' contains unresolved environment variable placeholder")
+
+        allow_metadata = os.environ.get("ALDERSON_ALLOW_METADATA_WEBHOOKS", "").lower() in {"1", "true"}
         if resolved.kind == "webhook":
-            if not resolved.url or not resolved.url.startswith(("http://", "https://")):
+            if not resolved.url:
                 raise ValueError(f"Webhook hook '{resolved.name}' requires an http:// or https:// url")
+            if _has_unresolved_env(resolved.url):
+                raise ValueError(f"Webhook hook '{resolved.name}' url contains unresolved environment variable placeholder")
+            parsed = urllib.parse.urlparse(resolved.url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise ValueError(f"Webhook hook '{resolved.name}' requires an http:// or https:// url with a hostname")
+            if not allow_metadata and _is_blocked_metadata_host(parsed.hostname):
+                raise ValueError(
+                    f"Webhook hook '{resolved.name}' targets blocked cloud metadata / link-local host '{parsed.hostname}'"
+                )
         elif resolved.kind == "jsonl":
             if not resolved.path:
                 raise ValueError(f"JSONL hook '{resolved.name}' requires a non-empty path")
@@ -533,16 +641,21 @@ class HookDispatcher:
 
         for slot in builtin:
             safe_headers = {
-                k: ("***" if any(tok in k.lower() for tok in ("auth", "token", "key", "secret")) else v)
+                k: ("***" if any(tok in k.lower() for tok in _SENSITIVE_HEADER_TOKENS) else v)
                 for k, v in slot.cfg.headers.items()
             }
+            target_display = (
+                redact_webhook_url(slot.cfg.url)
+                if slot.cfg.kind == "webhook" and slot.cfg.url
+                else (slot.cfg.path or "")
+            )
             with slot._lock:
                 stats_dict = slot.stats.to_dict()
             hooks_out.append(
                 {
                     "name": slot.cfg.name,
                     "type": slot.cfg.kind,
-                    "target": slot.cfg.url or slot.cfg.path or "",
+                    "target": target_display,
                     "format": slot.cfg.format,
                     "tiers": list(slot.cfg.tiers),
                     "surfaces": list(slot.cfg.surfaces),
@@ -550,6 +663,7 @@ class HookDispatcher:
                     "signed": bool(slot.cfg.secret),
                     "headers": safe_headers,
                     "timeout_sec": slot.cfg.timeout_sec,
+                    "timeout_ms": int(round(slot.cfg.timeout_sec * 1000.0)),
                     "max_retries": slot.cfg.max_retries,
                     "cooldown_sec": slot.cfg.cooldown_sec,
                     "stats": stats_dict,
@@ -580,13 +694,13 @@ class HookDispatcher:
             builtin = list(self._builtin)
             custom = list(self._custom)
         for slot in builtin:
-            name = slot.cfg.name.replace("\\", "\\\\").replace('"', '\\"')
+            name = _escape_prom_label(slot.cfg.name)
             with slot._lock:
                 st = slot.stats.to_dict()
             for status in ("delivered", "failed", "dropped", "deduped"):
                 lines.append(f'alderson_hook_deliveries_total{{hook="{name}",status="{status}"}} {st[status]}')
         for cslot in custom:
-            name = cslot.hook.name.replace("\\", "\\\\").replace('"', '\\"')
+            name = _escape_prom_label(cslot.hook.name)
             with cslot._lock:
                 st = cslot.stats.to_dict()
             for status in ("delivered", "failed"):

@@ -66,7 +66,7 @@ _SQL_UNION_SELECT_RE = re.compile(
     r")"
 )
 _SQL_SELECT_FROM_RE = re.compile(
-    r"(?i)\bselect\b(?:\s|/\*.*?\*/)+([a-zA-Z0-9_*,()@`'\".\s]{1,80}?)(?:\s|/\*.*?\*/)+\bfrom\b(?:\s|/\*.*?\*/)+([a-zA-Z0-9_`.\"'(\[]+)(?:\s+([a-zA-Z0-9_`\"']+))?"
+    r"(?i)\bselect\b(?:\s+|/\*.*?\*/)+([a-zA-Z0-9_*()@`'\".][a-zA-Z0-9_*,()@`'\". ]{0,78}?)\s+\bfrom\b(?:\s+|/\*.*?\*/)+([a-zA-Z0-9_`.\"'(\[]+)(?:\s+([a-zA-Z0-9_`\"']+))?"
 )
 _SQL_STACKED_RE = re.compile(
     r"(?i)(?:;\s*(?:drop\s+(?:table|database|schema|view|user)\b|truncate\s+table\b|delete\s+from\b|insert\s+into\b|update\s+[a-z_]\w*\s+set\b|alter\s+table\b|create\s+(?:table|user|function)\b|exec(?:ute)?\s+(?:xp_|sp_|\w+\(|['\"])|declare\s+@|waitfor\s+delay\b|shutdown\b|select\s+[\w*,(@])"
@@ -99,7 +99,7 @@ _SQL_TAUTOLOGY_RE = re.compile(
     r"|(?:true|1|not\s+false)\b(?=\s*(?:--|\#|/\*|\)|;|$|&))"
     r"|\d+\s*(?:--|\#|/\*)"
     r")"
-    r"|\b(?:or|and)\s+(?:(\d+)\s*=\s*\3\b|['\"](\w*)['\"]\s*=\s*['\"]\4['\"]|\d+\s*=\s*\d+\s*(?:--|\#|/\*))"
+    r"|\b(?:or|and)\s+(?:(\d+)\s*=\s*\3\b|\d+\s+between\s+\d+\s+and\s+\d+|['\"](\w*)['\"]\s*=\s*['\"]\4['\"]|\d+\s*=\s*\d+\s*(?:--|\#|/\*))"
     r"|\b\d{1,6}\s+(?:or|and)\s+\d{1,6}\s*=\s*\d{1,6}(?:\s*(?:&|$|--|#|/\*|;))"
     r"|['\"`]\s*(?:--(?:\s|$|\+|%20)|#(?:\s|$|&)|/\*.*?\*/|;(?=\s*(?:select|drop|exec|waitfor|declare|insert|update|delete)))"
     r"|\b(?:order|group)\s+by\s+\d{1,3}\s*(?:--|\#|/\*|$)"
@@ -111,10 +111,13 @@ _SQL_COMMENT_OBFUSC_RE = re.compile(
     r"(?i)(?:/\*!\d*\s*(?:select|union|and|or|from|where|sleep|concat|version)\b|\b(?:select|union|and|or|from|where)\s*/\*.*?\*/\s*(?:select|from|where|\d|['\"`(]|all\b))"
 )
 _SQL_BREAKOUT_RE = re.compile(
-    r"(?i)(?:['\"`]\s*(?:(?:or|and|xor|union)\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|['\"]\w+['\"]\s*=\s*['\"]\w+['\"])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*)"
+    r"(?i)(?:['\"`]\s*(?:(?:or|and|xor|union)\b|;|--|\#|/\*)|\b(?:or|and)\s+(?:\d+\s*=\s*\d+|\d+\s+between\s+\d+\s+and\s+\d+|['\"]\w*['\"]\s*=\s*['\"]\w*['\"])|;\s*(?:drop|delete|insert|update|select|exec|declare|waitfor)\b|\(\s*select\b|(?:pg_sleep|sleep|benchmark)\s*\(|--\s|/\*|\s#\s|\bcase\s+when\b|\bsqlite_master\b)"
 )
 _SEARCH_QUERY_KEYS = frozenset({"q", "query", "search", "s", "keyword", "keywords", "term", "prompt", "question", "msg", "message", "content", "text", "comment", "pq", "bq", "qry"})
-_SQL_LEADING_BREAKOUT_RE = re.compile(r"^\s*(?:['\"`]|(?:\d+\s*['\"`])|;\s*(?:drop|select|delete|insert|update|exec|waitfor))", re.I)
+_SQL_LEADING_BREAKOUT_RE = re.compile(
+    r"^\s*(?:['\"`]|(?:\d+\s*['\"`])|(?:\d+\s+(?:union|or|and|xor|order\s+by|group\s+by|having)\b)|;\s*(?:drop|select|delete|insert|update|exec|waitfor))",
+    re.I,
+)
 
 _PROSE_FIELD_KEYS = frozenset(
     {
@@ -299,6 +302,9 @@ _PROSE_DOC_CONTEXT_WORDS = frozenset(
         "properly",
         "classic",
         "explain",
+        "difference",
+        "versus",
+        "compare",
     }
 )
 _SQL_KEYWORDS_FOR_PROSE = frozenset(
@@ -318,6 +324,15 @@ _SQL_KEYWORDS_FOR_PROSE = frozenset(
         "set",
         "table",
         "database",
+        "between",
+        "as",
+        "like",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+        "exists",
         "schema",
         "order",
         "group",
@@ -463,35 +478,51 @@ def _text_is_sql_in_natural_prose(text: str) -> bool:
     has_fenced = bool(_FENCED_CODE_RE.search(s))
     has_inline = bool(_INLINE_CODE_RE.search(s))
     if has_fenced or has_inline:
-        outside = _FENCED_CODE_RE.sub(" ", s)
-        outside = _INLINE_CODE_RE.sub(" ", outside)
-        if not _SQL_BREAKOUT_RE.search(outside):
-            p_cnt, stop_cnt, doc_cnt = _prose_word_stats(outside)
-            if p_cnt >= 3 and (stop_cnt >= 1 or doc_cnt >= 1):
-                return True
+        allow_strip = True
+        for m in _INLINE_CODE_RE.finditer(s):
+            inner = m.group(0).strip("`")
+            if inner.lstrip().startswith(("'", '"')) or "--" in inner or "/*" in inner or "#" in inner:
+                allow_strip = False
+                break
+        if allow_strip:
+            outside = _FENCED_CODE_RE.sub(" ", s)
+            outside = _INLINE_CODE_RE.sub(" ", outside)
+            if not _SQL_BREAKOUT_RE.search(outside):
+                p_cnt, stop_cnt, doc_cnt = _prose_word_stats(outside)
+                if p_cnt >= 3 and (stop_cnt >= 1 or doc_cnt >= 1):
+                    return True
 
-    # 1b. Natural-language CJK prose discussing SQL (`>= 6` CJK ideographs and ZERO ASCII quote/comment/semicolon breakout)
-    cjk_cnt = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
-    if cjk_cnt >= 6 and not any(tok in s for tok in ("'", '"', "`", "--", "/*", ";")):
-        return True
-
-    # 2. Break-out SQLi syntax quoted inside prose (requires genuine prose BEFORE the break-out!)
+    # 2. Break-out SQLi syntax quoted inside prose (requires genuine SQL/doc framing BEFORE the break-out!)
     bm = _SQL_BREAKOUT_RE.search(s)
     if bm:
         before = s[: bm.start()]
         after_raw = s[bm.end() :]
-        # Strip SQL comment decoy text when checking whether real prose preceded the quote
+        # Strip `#` / `/*` comment tails and REQUIRE `b_doc >= 1` strictly before the breakout
+        # so trailing `--` comment decoys can never forge technical/doc context.
+        after = re.split(r"/\*|#", after_raw, maxsplit=1)[0]
         b_words, b_stop, b_doc = _prose_word_stats(before)
-        a_words, a_stop, a_doc = _prose_word_stats(after_raw)
-        if b_words >= 4 and (b_stop >= 1 or b_doc >= 1) and (b_doc >= 1 or a_doc >= 1) and a_words >= 3 and a_stop >= 1:
+        a_words, a_stop, _a_doc = _prose_word_stats(after)
+        if b_words >= 4 and (b_stop >= 1 or b_doc >= 1) and b_doc >= 1 and a_words >= 3 and a_stop >= 1:
             return True
         return False
 
+    # 2b. Natural-language CJK prose discussing SQL (runs AFTER breakout_re and rejects `#` too!)
+    cjk_cnt = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    if cjk_cnt >= 6 and not any(tok in s for tok in ("'", '"', "`", "--", "/*", "#", ";")):
+        return True
+
     # 3. Non-breakout SQL statements/terms inside natural prose (e.g. SELECT ... FROM, UNION ALL SELECT)
     # Strip any trailing comment text before counting prose so comment padding cannot forge prose.
-    uncommented = re.split(r"--|/\*", s, maxsplit=1)[0]
+    uncommented = re.split(r"--|/\*|#", s, maxsplit=1)[0]
+    low_u = uncommented.lower()
+    if " as " in low_u and ("union " in low_u or " from " in low_u) and "," in low_u:
+        return False
     p_cnt, stop_cnt, doc_cnt = _prose_word_stats(uncommented)
-    return p_cnt >= 4 and stop_cnt >= 2 and (p_cnt >= 6 or doc_cnt >= 1)
+    if p_cnt >= 4 and stop_cnt >= 2 and (p_cnt >= 6 or doc_cnt >= 1):
+        return True
+    if not any(ch.isdigit() or ch in "='\"`;#" for ch in uncommented):
+        return p_cnt >= 3 and stop_cnt >= 1 and doc_cnt >= 2
+    return False
 
 
 def _split_raw_http_zones(raw_text: str) -> tuple[bool, str, str, str, str]:
@@ -560,11 +591,31 @@ def _body_is_sql_in_prose(body: str, headers_block: str, path: str) -> bool:
         return False
 
     # JSON object body: every SQL-bearing string leaf must sit in a prose key AND pass prose verification.
-    if b.startswith("{") and b.endswith("}"):
+    if b.startswith("{"):
+        if not b.endswith("}") or len(b) > 65536:
+            return False
+        dup_found = False
+
+        def _check_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            nonlocal dup_found
+            seen: set[str] = set()
+            out_d: dict[str, object] = {}
+            for kk, vv in pairs:
+                kl = kk.lower()
+                if kl in seen:
+                    dup_found = True
+                seen.add(kl)
+                out_d[kk] = vv
+            return out_d
+
         try:
-            obj = json.loads(b, strict=False)
+            obj = json.loads(b, strict=False, object_pairs_hook=_check_dup_pairs)
+            if dup_found:
+                return False
             if isinstance(obj, dict):
                 leaves = _extract_json_string_leaves(obj)
+                if any(_contains_sql_signal(k) for k, _ in leaves):
+                    return False
                 sql_leaves = [(k, v) for k, v in leaves if _contains_sql_signal(v)]
                 if not sql_leaves:
                     return False
@@ -576,6 +627,7 @@ def _body_is_sql_in_prose(body: str, headers_block: str, path: str) -> bool:
                 return True
         except Exception:
             pass
+        return False
 
     # Form-urlencoded body (`comment=...&title=...`)
     if "=" in b and "\n" not in b and not b.startswith("{"):
@@ -605,8 +657,15 @@ def _query_is_non_breakout_search_prose(query: str) -> bool:
     """Allow natural-language SQL questions in explicit search/message parameters only when zero quote/comment break-out syntax exists."""
     if not query:
         return False
+    for seg in query.split("&"):
+        if seg and "=" not in seg:
+            dec_seg = urllib.parse.unquote_plus(urllib.parse.unquote_plus(seg))
+            if _contains_sql_signal(dec_seg):
+                return False
     pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
     if not pairs:
+        return False
+    if any(_contains_sql_signal(k) for k, _ in pairs):
         return False
     sql_pairs = [(k.lower(), v) for k, v in pairs if _contains_sql_signal(v)]
     if not sql_pairs:
@@ -616,8 +675,7 @@ def _query_is_non_breakout_search_prose(query: str) -> bool:
             return False
         if _SQL_LEADING_BREAKOUT_RE.match(v):
             return False
-        # Allow non-quoted English explanation like `msg=1 and 1=1 is a valid math statement` ONLY if genuine prose follows
-        if re.search(r"['\"`;]|--|/\*", v):
+        if re.search(r"['\"`;#]|--|/\*", v):
             return False
         if not _text_is_sql_in_natural_prose(v):
             return False
@@ -645,13 +703,15 @@ def is_sql_in_prose_context(
     if is_http:
         dec_path = urllib.parse.unquote(urllib.parse.unquote(path))
         dec_query = urllib.parse.unquote_plus(urllib.parse.unquote_plus(query))
-        if _check_sqli_ast(dec_path) or _check_sqli_ast(headers_block):
+        dec_hdrs = urllib.parse.unquote_plus(urllib.parse.unquote_plus(headers_block)) if "%" in headers_block else headers_block
+        dec_body = urllib.parse.unquote_plus(urllib.parse.unquote_plus(body)) if "%" in body else body
+        if _check_sqli_ast(dec_path) or _check_sqli_ast(headers_block) or _check_sqli_ast(dec_hdrs):
             return False
         query_has_sql = _contains_sql_signal(dec_query)
         if query_has_sql:
             if not _query_is_non_breakout_search_prose(query):
                 return False
-            if not body or not _contains_sql_signal(body):
+            if not body or (not _contains_sql_signal(body) and not _contains_sql_signal(dec_body) and "\\u0027" not in body and "\\u0022" not in body):
                 return True
         if route_expected_prose:
             return True
@@ -1182,10 +1242,13 @@ def _scan_non_sql_vectors(text: str, raw_text: str = "") -> list[str]:
         hits.append("scanner:exploit_user_agent")
     if _GRAPHQL_INTROSPECT_RE.search(text) or ("graphql" in text.lower() and len(_GRAPHQL_ALIAS_RE.findall(text)) >= 3):
         hits.append("graphql:introspection_or_batching")
-    # HTTP Request Smuggling check on raw headers (simultaneous CL + TE)
+    # HTTP Request Smuggling check on raw headers (linear CL+TE and duplicate Content-Length check; zero ReDoS)
     hdr_src = raw_text.split("\n\n", 1)[0].split("\r\n\r\n", 1)[0] if raw_text else text
-    hdr_flat = hdr_src.replace("\r\n", " ").replace("\n", " ")
-    if _SMUGGLING_RE.search(hdr_flat):
+    hdr_low = hdr_src.lower()
+    has_cl = bool(re.search(r"(?:^|\n|\s)content-length\s*:", hdr_low))
+    has_te = bool(re.search(r"(?:^|\n|\s)(?:transfer-encoding|x-original-transfer-encoding)\s*:", hdr_low))
+    dup_cl = sum(1 for ln in hdr_src.splitlines()[1:] if ":" in ln and ln.split(":", 1)[0].strip().lower() == "content-length") > 1
+    if dup_cl or (has_cl and has_te):
         hits.append("protocol:http_request_smuggling")
     return hits
 
@@ -1214,16 +1277,31 @@ def _strip_benign_search_referrers_for_sqli(text: str) -> str:
         return text
 
     def _repl(m: re.Match[str]) -> str:
-        seg = m.group(0)
+        full_seg = m.group(0)
+        trailing = ""
+        seg = full_seg
+        for marker in (" body=", " hdr="):
+            if marker in seg:
+                idx = seg.index(marker)
+                trailing = seg[idx:] + trailing
+                seg = seg[:idx]
         q_part = seg.split("?q=", 1)[1] if "?q=" in seg else (seg.split("searchQuery=", 1)[1] if "searchQuery=" in seg else (seg.split("query=q=", 1)[1] if "query=q=" in seg else seg))
-        # Never strip if the search query starts with a SQL break-out quote/semicolon or has SQL comment/exploit UNION injection
-        if _SQL_LEADING_BREAKOUT_RE.match(q_part) or re.search(r"['\"`]\s*(?:or|and|union)\b|/\*|--\s|union\s+(?:all\s+)?select\s+(?:\d+|null\b|@@|\*|['\"`(]|0x|concat\(|version\(|[a-z_]\w*\s+from\b)", q_part, re.I):
-            return seg
-        has_non_ascii = any(ord(ch) > 127 for ch in q_part) or "%e" in q_part.lower()
+        ql = q_part.lower()
+        if (
+            _SQL_LEADING_BREAKOUT_RE.match(q_part)
+            or any(ch in q_part for ch in ("'", '"', "`", ";", "#"))
+            or "/*" in q_part
+            or "--" in q_part
+            or "union select" in ql
+            or "union all select" in ql
+            or any(fn in ql for fn in ("sleep(", "pg_sleep(", "benchmark(", "waitfor ", "extractvalue("))
+        ):
+            return full_seg
+        has_non_ascii = any(ord(ch) > 127 for ch in q_part) or "%e" in ql
         p_cnt, stop_cnt, doc_cnt = _prose_word_stats(q_part)
         if has_non_ascii or (p_cnt >= 3 and (stop_cnt >= 1 or doc_cnt >= 1)) or "site:" in seg.lower():
-            return "Referer:/search?q=<search_query>"
-        return seg
+            return "Referer:/search?q=<search_query>" + trailing
+        return full_seg
 
     return _ANALYTICS_SEARCH_REF_RE.sub(_repl, text)
 
@@ -1234,8 +1312,39 @@ def verify_http_syntax(
     raw_text: str = "",
     route_expected_prose: bool = False,
 ) -> SyntaxVerdict:
-    """Run deterministic inline syntax verification on normalized HTTP payloads (incl. full-body streaming scan)."""
+    """Run deterministic inline syntax verification on normalized HTTP payloads (incl. full-header & full-body streaming scan)."""
     hits = _scan_non_sql_vectors(canonical_text, raw_text=raw_text)
+
+    # Scan ALL raw HTTP headers (up to 64 headers / 32 KB) before headers[:4] / boilerplate stripping!
+    hdr_joined = ""
+    if not hits and raw_text:
+        hdr_blk = raw_text.split("\r\n\r\n", 1)[0].split("\n\n", 1)[0]
+        extra_hdrs: list[str] = []
+        total_h = 0
+        for ln in hdr_blk.splitlines()[1:65]:
+            if total_h >= 32768:
+                break
+            if ":" in ln:
+                hk, hv = ln.split(":", 1)
+                hkl = hk.strip().lower()
+                hvs = hv.strip()
+                if not hvs:
+                    continue
+                if hkl in {"host", "accept", "accept-language", "accept-encoding", "connection", "content-length", "cache-control", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site"} and len(hvs) <= 96 and ".." not in hvs and "${" not in hvs and "()" not in hvs and re.fullmatch(r"[A-Za-z0-9._/,;= :+*-]+", hvs):
+                    continue
+                if hkl in {"referer", "origin"} and hvs.lower().startswith(("http://", "https://")):
+                    after_s = hvs.split("://", 1)[1]
+                    if "/" not in after_s or not after_s.split("/", 1)[1]:
+                        continue
+                    hvs = "/" + after_s.split("/", 1)[1]
+                dec_v = urllib.parse.unquote_plus(urllib.parse.unquote_plus(hvs[:1024])) if "%" in hvs else hvs[:1024]
+                dec_v = _deobfuscate_js(dec_v)
+                entry = f"{hk.strip()}:{dec_v}"
+                extra_hdrs.append(entry)
+                total_h += len(entry)
+        if extra_hdrs:
+            hdr_joined = " ; ".join(extra_hdrs)
+            hits.extend(_scan_non_sql_vectors(f"method=GET path=/ hdr={hdr_joined}"))
 
     # Full-query & full-body streaming scan up to 128 KB when `canonical_text` truncated (`" ... "`) or request > 900B
     if not hits and raw_text and len(raw_text) > 380 and (" ... " in canonical_text or len(raw_text) > 900) and "<binary_body" not in canonical_text:
@@ -1260,6 +1369,8 @@ def verify_http_syntax(
                     hits.append(sqli_b)
 
     sqli = _check_sqli_ast(_strip_benign_search_referrers_for_sqli(canonical_text))
+    if not sqli and not hits and hdr_joined:
+        sqli = _check_sqli_ast(_strip_benign_search_referrers_for_sqli(hdr_joined))
     if sqli and not is_sql_in_prose_context(
         canonical_text,
         raw_text=raw_text,

@@ -46,6 +46,8 @@ pub struct HttpRequest {
     pub host: String,
     #[prost(string, tag = "11")]
     pub body: String,
+    #[prost(bytes = "vec", tag = "12")]
+    pub raw_body: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -128,9 +130,54 @@ pub struct CheckResponse {
     pub http_response: Option<HttpResponse>,
 }
 
+fn header_has_attack_metachar(val: &str) -> bool {
+    let low = val.to_ascii_lowercase();
+    val.bytes()
+        .any(|b| matches!(b, b'\'' | b'"' | b'`' | b'<' | b'>' | b'|' | b'\0' | b'\r' | b'\n'))
+        || val.contains("${")
+        || val.contains("{{")
+        || val.contains("%{")
+        || val.contains("$(")
+        || val.contains("../")
+        || val.contains("..\\")
+        || low.contains("union ")
+        || low.contains("select ")
+        || low.contains("jndi:")
+        || low.contains("<script")
+        || low.contains("javascript:")
+        || low.contains("%2e%2e")
+        || low.contains("%00")
+        || low.contains("%0a")
+        || low.contains("%0d")
+}
+
+fn is_safe_id_header(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && !val.contains("..")
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/' | b',' | b' '))
+}
+
+/// Extract client IP from `X-Forwarded-For`:
+/// - When `trust_forwarded == false`, take the rightmost non-empty hop (appended by Envoy from
+///   the real downstream peer, preventing client-spoofed leftmost XFF entries).
+/// - When `trust_forwarded == true`, take the leftmost non-empty hop (behind a trusted CDN/LB).
+pub fn extract_xff_actor(xff: &str, trust_forwarded: bool) -> Option<String> {
+    let mut hops = xff.split(',').map(str::trim).filter(|s| !s.is_empty());
+    let chosen = if trust_forwarded {
+        hops.next()
+    } else {
+        hops.next_back()
+    };
+    chosen.map(|s| s.to_string())
+}
+
 /// Reconstruct an HTTP/1.1 request preserving ALL security-relevant headers
 /// (User-Agent, Cookie, Referer, Origin, Host, Content-Type, Transfer-Encoding,
-/// Content-Length, Next-Action, X-*, custom headers) and up to 128 KB UTF-8-safe body.
+/// Content-Length, Next-Action, X-*, custom headers, plus any boilerplate header
+/// carrying attack metacharacters) in deterministic sorted order with up to 128 KB UTF-8-safe body.
 pub fn build_envoy_raw_http<'a, I>(
     method: &str,
     path: &str,
@@ -141,10 +188,6 @@ where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
     const SKIP_HEADERS: &[&str] = &[
-        "x-original-method",
-        "x-original-uri",
-        "x-tenant-id",
-        "x-actor-id",
         "accept",
         "accept-language",
         "accept-encoding",
@@ -163,20 +206,32 @@ where
         "sec-ch-ua-mobile",
         "sec-ch-ua-platform",
     ];
-    let mut hdr_lines: Vec<String> = Vec::new();
+    let mut collected: Vec<(String, String, String)> = Vec::new();
     for (k, v) in headers {
-        let kl = k.trim().to_ascii_lowercase();
+        let kt = k.trim();
+        let kl = kt.to_ascii_lowercase();
         let vs = v.trim();
         if kl.is_empty()
             || vs.is_empty()
             || kl.starts_with(':')
             || kl.starts_with("x-envoy-")
-            || SKIP_HEADERS.contains(&kl.as_str())
+            || matches!(kl.as_str(), "x-original-method" | "x-original-uri")
         {
             continue;
         }
-        hdr_lines.push(format!("{}: {}", k.trim(), vs));
+        if matches!(kl.as_str(), "x-tenant-id" | "x-actor-id") && is_safe_id_header(vs) {
+            continue;
+        }
+        if SKIP_HEADERS.contains(&kl.as_str()) && !header_has_attack_metachar(vs) {
+            continue;
+        }
+        collected.push((kl, kt.to_string(), vs.to_string()));
     }
+    collected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let hdr_lines: Vec<String> = collected
+        .into_iter()
+        .map(|(_, k, v)| format!("{}: {}", k, v))
+        .collect();
     let mut out = format!("{} {} HTTP/1.1", method, path);
     if !hdr_lines.is_empty() {
         out.push('\n');
@@ -193,36 +248,76 @@ where
 #[derive(Clone)]
 pub struct EnvoyAuthzService {
     sidecar: Arc<AldersonSidecar>,
+    trust_forwarded_headers: bool,
 }
 
 impl EnvoyAuthzService {
+    #[allow(dead_code)]
     pub fn new(sidecar: Arc<AldersonSidecar>) -> Self {
-        Self { sidecar }
+        Self::with_trust_forwarded(sidecar, false)
+    }
+
+    pub fn with_trust_forwarded(
+        sidecar: Arc<AldersonSidecar>,
+        trust_forwarded_headers: bool,
+    ) -> Self {
+        Self {
+            sidecar,
+            trust_forwarded_headers,
+        }
     }
 
     #[allow(clippy::result_large_err)]
     async fn handle_check(&self, req: Request<CheckRequest>) -> Result<Response<CheckResponse>, Status> {
         let cr = req.into_inner();
-        let attrs = cr.attributes.unwrap_or_default();
+        let attrs = cr
+            .attributes
+            .ok_or_else(|| Status::invalid_argument("missing ext_authz attributes"))?;
         let src_ip = attrs
             .source
             .and_then(|s| s.address)
             .and_then(|a| a.socket_address)
             .map(|sa| sa.address)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "envoy-client".to_string());
-        let http_req = attrs.request.and_then(|r| r.http).unwrap_or_default();
-        let tenant_id = http_req
-            .headers
-            .get("x-tenant-id")
-            .cloned()
-            .unwrap_or_else(|| "default".to_string());
-        let actor_id = http_req
-            .headers
-            .get("x-forwarded-for")
-            .or_else(|| http_req.headers.get("x-actor-id"))
-            .cloned()
-            .unwrap_or(src_ip);
+            .filter(|s| !s.is_empty());
+        let http_req = attrs
+            .request
+            .and_then(|r| r.http)
+            .ok_or_else(|| Status::invalid_argument("missing http request attributes"))?;
+
+        let header_get_ci = |target: &str| -> Option<&str> {
+            http_req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v.as_str())
+        };
+
+        let tenant_id = if self.trust_forwarded_headers {
+            header_get_ci("x-tenant-id")
+                .filter(|v| is_safe_id_header(v.trim()))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| "default".to_string())
+        } else {
+            "default".to_string()
+        };
+
+        let actor_id = if self.trust_forwarded_headers {
+            header_get_ci("x-forwarded-for")
+                .and_then(|v| extract_xff_actor(v, true))
+                .or_else(|| {
+                    header_get_ci("x-actor-id")
+                        .filter(|v| is_safe_id_header(v.trim()))
+                        .map(|v| v.trim().to_string())
+                })
+                .or(src_ip)
+                .unwrap_or_else(|| "envoy-client".to_string())
+        } else {
+            src_ip
+                .or_else(|| {
+                    header_get_ci("x-forwarded-for").and_then(|v| extract_xff_actor(v, false))
+                })
+                .unwrap_or_else(|| "envoy-client".to_string())
+        };
 
         let method = if http_req.method.is_empty() {
             "GET".to_string()
@@ -234,15 +329,27 @@ impl EnvoyAuthzService {
         } else {
             http_req.path
         };
+        let body_cow: std::borrow::Cow<'_, str> = if !http_req.body.is_empty() {
+            std::borrow::Cow::Borrowed(http_req.body.as_str())
+        } else if !http_req.raw_body.is_empty() {
+            String::from_utf8_lossy(&http_req.raw_body)
+        } else {
+            std::borrow::Cow::Borrowed("")
+        };
         let mut hdr_pairs: Vec<(&str, &str)> = http_req
             .headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        if !http_req.host.is_empty() && !http_req.headers.contains_key("host") {
+        if !http_req.host.is_empty()
+            && !http_req
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("host"))
+        {
             hdr_pairs.push(("host", http_req.host.as_str()));
         }
-        let raw_log = build_envoy_raw_http(&method, &path, hdr_pairs, &http_req.body);
+        let raw_log = build_envoy_raw_http(&method, &path, hdr_pairs, &body_cow);
 
         let score_req = ScoreEventRequest {
             raw: raw_log,
@@ -264,46 +371,52 @@ impl EnvoyAuthzService {
             .map_err(|e| Status::internal(format!("worker join error: {}", e)))?
             .map_err(|e| Status::internal(format!("alderson score error: {}", e)))?;
 
-        let hdrs = vec![
-            HeaderValueOption {
+        let resp = if dec.tier == "auto_block" {
+            // Do NOT leak internal score, latency, or rule evidence to external callers in 403 responses.
+            let denied_hdrs = vec![HeaderValueOption {
                 header: Some(HeaderValue {
                     key: "x-alderson-tier".to_string(),
                     value: dec.tier.clone(),
                 }),
-            },
-            HeaderValueOption {
-                header: Some(HeaderValue {
-                    key: "x-alderson-score".to_string(),
-                    value: format!("{:.4}", dec.entity_score),
-                }),
-            },
-            HeaderValueOption {
-                header: Some(HeaderValue {
-                    key: "x-alderson-latency-ms".to_string(),
-                    value: format!("{:.3}", dec.latency_ms),
-                }),
-            },
-        ];
-
-        let resp = if dec.tier == "auto_block" {
+            }];
             CheckResponse {
                 status: Some(RpcStatus {
                     code: 7,
-                    message: format!("Alderson auto_block ({})", dec.syntax_evidence),
+                    message: "Request blocked by security policy".to_string(),
                 }),
                 http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
                     status: Some(HttpStatus { code: 403 }),
-                    headers: hdrs,
+                    headers: denied_hdrs,
                     body: "Blocked by Alderson Security Sidecar".to_string(),
                 })),
             }
         } else {
+            let ok_hdrs = vec![
+                HeaderValueOption {
+                    header: Some(HeaderValue {
+                        key: "x-alderson-tier".to_string(),
+                        value: dec.tier.clone(),
+                    }),
+                },
+                HeaderValueOption {
+                    header: Some(HeaderValue {
+                        key: "x-alderson-score".to_string(),
+                        value: format!("{:.4}", dec.entity_score),
+                    }),
+                },
+                HeaderValueOption {
+                    header: Some(HeaderValue {
+                        key: "x-alderson-latency-ms".to_string(),
+                        value: format!("{:.3}", dec.latency_ms),
+                    }),
+                },
+            ];
             CheckResponse {
                 status: Some(RpcStatus {
                     code: 0,
                     message: "OK".to_string(),
                 }),
-                http_response: Some(HttpResponse::OkResponse(OkHttpResponse { headers: hdrs })),
+                http_response: Some(HttpResponse::OkResponse(OkHttpResponse { headers: ok_hdrs })),
             }
         };
         Ok(Response::new(resp))

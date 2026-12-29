@@ -222,7 +222,7 @@ def _is_luhn_valid(digits: str) -> bool:
 def _is_syntax_safe_secret_value(val: str) -> bool:
     """Return True iff `val` carries zero injection/traversal/template metacharacters."""
     v = val.strip()
-    if not v or len(v) > 256:
+    if not v or len(v) > 4096:
         return False
     if _EXPLOIT_META_RE.search(v):
         return False
@@ -1231,11 +1231,14 @@ def _canonicalize_http_request(text: str) -> str:
         or (raw_hdr_names.count("content-length") > 1)
     )
     content_type_low = ""
+    content_encoding_low = ""
     for ln in raw_hdr_lines:
         hn, hv = ln.split(":", 1)
-        if hn.strip().lower() == "content-type":
+        hnl = hn.strip().lower()
+        if hnl == "content-type" and not content_type_low:
             content_type_low = hv.strip().lower()
-            break
+        elif hnl == "content-encoding" and not content_encoding_low:
+            content_encoding_low = hv.strip().lower()
 
     for ln in lines[1:]:
         if not in_body:
@@ -1312,20 +1315,59 @@ def _canonicalize_http_request(text: str) -> str:
 
     # Binary/compressed body guard: protobuf, gzip, octet-stream, or >15% non-printable binary bytes
     # must NEVER emit `<bad_utf8>` LFI false positives or corrupt neural tokens!
-    def _is_binary_body(b: str, ct: str, q: str) -> bool:
+    def _is_binary_body(b: str, ct: str, ce: str, q: str) -> bool:
         if not b:
             return False
-        if any(k in ct for k in ("application/x-protobuf", "application/protobuf", "application/grpc", "application/octet-stream", "image/", "audio/", "video/", "font/", "application/gzip", "application/zip")):
+        if b.startswith(
+            (
+                "\x1f\x8b",
+                "\x1f\ufffd\x08",
+                "\x89PNG\r\n\x1a\n",
+                "\ufffdPNG\r\n\x1a\n",
+                "\xff\xd8\xff",
+                "GIF87a",
+                "GIF89a",
+                "%PDF-",
+                "PK\x03\x04",
+                "\x00asm",
+                "\x7fELF",
+            )
+        ):
             return True
-        if b.startswith("\x1f\x8b"):
+        media = ct.split(";", 1)[0].strip().lower()
+        has_compressed_ce = any(tok in ce for tok in ("gzip", "deflate", "br", "zstd"))
+        declared_binary = has_compressed_ce or (
+            "xml" not in media
+            and "svg" not in media
+            and (
+                media in {
+                    "application/x-protobuf",
+                    "application/protobuf",
+                    "application/grpc",
+                    "application/grpc+proto",
+                    "application/octet-stream",
+                    "application/gzip",
+                    "application/zip",
+                    "application/pdf",
+                    "application/wasm",
+                }
+                or media.startswith(("image/", "audio/", "video/", "font/"))
+            )
+        )
+        sample = b[:4096]
+        stripped_s = sample.lstrip()
+        if stripped_s.startswith(("{", "[", "<")):
+            return False
+        ctrl = sum(1 for ch in sample if ord(ch) < 0x20 and ch not in "\t\n\r")
+        fffd = sample.count("\ufffd")
+        total = max(1, len(sample))
+        if declared_binary and (ctrl >= 2 or (ctrl + fffd) / total >= 0.02):
             return True
-        sample = b[:512]
-        bad_cnt = sum(1 for ch in sample if ch == "\ufffd" or (ord(ch) < 0x20 and ch not in "\t\n\r"))
-        if bad_cnt / max(1, len(sample)) >= 0.12 and ("compress=1" in q or bad_cnt >= 12):
+        if (ctrl >= 12 and (ctrl / total) >= 0.15) or (ctrl >= 8 and ((ctrl + fffd) / total) >= 0.15):
             return True
         return False
 
-    body_is_binary = _is_binary_body(body, content_type_low, query)
+    body_is_binary = _is_binary_body(body, content_type_low, content_encoding_low, query)
 
     #   1. Recursive URL decoding (up to 2 passes) + HTML entity + JSON `\uXXXX` / `\xXX` decoding
     #      so obfuscated XSS/SQLi (e.g. `\u006a\u0061\u0076\u0061\u0073\u0063...`) is exposed cleanly.

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/*"]
   pull_request:
 
 jobs:
@@ -30,9 +30,32 @@ jobs:
       - name: Install zero-PyTorch runtime & test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ./python pytest
+          pip install -e ./python pytest onnx
       - name: Run unit tests (strict zero-PyTorch check)
         run: pytest -v tests/test_sidecar.py
+      - name: Verify ONNX Runtime contrib ops (CPU)
+        run: |
+          python - <<'PY'
+          import numpy as np
+          import onnx
+          from onnx import TensorProto, helper
+          import onnxruntime as ort
+
+          B, L, D, H = 1, 16, 32, 4
+          x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [B, L, D])
+          y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [B, L, D])
+          zero = helper.make_tensor("zero", TensorProto.FLOAT, [B, L, D], np.zeros(B * L * D, dtype=np.float32))
+          gamma = helper.make_tensor("gamma", TensorProto.FLOAT, [D], np.ones(D, dtype=np.float32))
+          n1 = helper.make_node("SkipSimplifiedLayerNormalization", ["x", "zero", "gamma"], ["h"], domain="com.microsoft", epsilon=1e-5)
+          n2 = helper.make_node("MultiHeadAttention", ["h", "h", "h"], ["y"], domain="com.microsoft", num_heads=H)
+          g = helper.make_graph([n1, n2], "contrib_smoke", [x], [y], [zero, gamma])
+          m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)])
+          onnx.checker.check_model(m)
+          sess = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"])
+          out = sess.run(None, {"x": np.ones((B, L, D), dtype=np.float32)})[0]
+          assert out.shape == (B, L, D) and np.isfinite(out).all()
+          print("ONNX_CONTRIB_CPU_OK")
+          PY
       - name: Run SQL-in-text regression eval
         run: python evals/sql_in_text.py --mode syntax --strict
       - name: Run web, Envoy UTF-8, and dotfile regression eval

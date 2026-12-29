@@ -4,11 +4,13 @@
 
 Alderson is a self-hosted streaming telemetry classifier and Envoy authorization sidecar written in Rust. It runs on CPU through ONNX Runtime, so it needs no GPU or PyTorch install.
 
-On the [SOCBench Detection](https://socbench.org) benchmark, the shipped v2 ONNX bundle reaches 99.7% balanced accuracy. It produces zero false positives across all 543 benign units. Balanced accuracy is defined as (TPR + TNR) / 2, and [evals/SOCBENCH.md](./evals/SOCBENCH.md) covers the exact splits and scoring script.
+On the [SOCBench Detection](https://socbench.org) benchmark, the shipped v3 ONNX bundle reaches 99.6% balanced accuracy. It produces zero false positives across all 543 benign units. Scoring all 1,205 units takes 24.1 seconds on CPU. Balanced accuracy is defined as (TPR + TNR) / 2, and [evals/SOCBENCH.md](./evals/SOCBENCH.md) covers the exact splits and scoring script.
 
-On held-out high-traffic HTTP traffic, v2 blocks 92.6% of attacks at a 0.13% false positive rate. On a 242-case Envoy authorization matrix, it blocks 92.1% of attacks with zero false positives. On mixed real HTTP traffic, the Rust sidecar sustains 15,287 requests per second on an Apple M5 Pro CPU. Median latency is 0.016 ms. Tail latency at p99 stays at 1.43 ms.
+On held-out high-traffic HTTP traffic, v3 blocks 94.6% of attacks. Its false positive rate on that stream is 0.22%. On a 242-case Envoy authorization matrix, it blocks 91.7% of attacks. It produced one false block across 94 benign requests.
 
-The stripped Rust binary is 8.2 MB. Each tracked entity uses 2 KB of memory. Alderson connects to Envoy over v3 gRPC or HTTP external authorization, and exports OCSF v1.x Detection Findings alongside Prometheus metrics.
+On mixed real HTTP traffic, the Rust sidecar sustains 16,512 requests per second on an Apple M5 Pro CPU. Median latency is 0.052 ms. Tail latency at p99 stays at 0.82 ms. On worst-case 128-token inputs at batch size 1, the v3 encoder finishes in 0.44 ms on four CPU threads. Single-thread latency is 0.48 ms.
+
+The stripped Rust binary is 8.4 MB. Each tracked entity uses 2 KB of memory. Alderson connects to Envoy over v3 gRPC or HTTP external authorization, and exports OCSF v1.x Detection Findings alongside Prometheus metrics.
 
 ## Benchmarks
 
@@ -16,32 +18,34 @@ The stripped Rust binary is 8.2 MB. Each tracked entity uses 2 KB of memory. Ald
 
 ### Classification quality
 
-Every row below evaluates the shipped v2 CPU ONNX bundle. HTTP rows measure Envoy 403 auto-blocks, while NetFlow, Cloud, Host, and Agent rows evaluate the standard ONNX sidecar. Full SOCBench scripts and protocol definitions are in [evals/SOCBENCH.md](./evals/SOCBENCH.md).
+Every row below evaluates the shipped v3 CPU ONNX bundle. HTTP rows measure Envoy 403 auto-blocks, while NetFlow, Cloud, Host, and Agent rows evaluate the standard ONNX sidecar. Full SOCBench scripts and protocol definitions are in [evals/SOCBENCH.md](./evals/SOCBENCH.md).
 
 | Benchmark / Surface | Balanced Accuracy | TPR | TNR | FPR |
 |---|---:|---:|---:|---:|
-| SOCBench Detection Protocol A (1,205 NetFlow units) | 99.7% | 99.4% | 100.0% | 0.00% |
-| High-traffic HTTP / WAF stream (16,579 benign, 336 attacks) | 96.2% | 92.6% | 99.87% | 0.13% |
-| Held-out WAF payload corpus (36,959 attacks, 112 benign) | 97.2% | 97.9% | 96.4% | 3.57% |
-| Envoy 403 HTTP & API matrix (242 attacks, 94 benign) | 96.1% | 92.1% | 100.0% | 0.00% |
-| Adversarial SQLi evasion suite (400 mutated attacks) | 98.9% | 97.8% | 100.0% | 0.00% |
+| SOCBench Detection Protocol A (1,205 NetFlow units) | 99.6% | 99.2% | 100.0% | 0.00% |
+| High-traffic HTTP / WAF stream (16,579 benign, 336 attacks) | 97.2% | 94.6% | 99.78% | 0.22% |
+| Held-out WAF payload corpus (36,959 attacks, 112 benign) | 98.2% | 98.2% | 98.2% | 1.79% |
+| Envoy 403 HTTP & API matrix (242 attacks, 94 benign) | 95.3% | 91.7% | 98.9% | 1.06% |
+| Adversarial SQLi evasion suite (400 mutated attacks, 94 benign) | 98.7% | 98.5% | 98.9% | 1.06% |
 | SQL-in-text prose and smuggling eval (120 cases) | 100.0% | 100.0% | 100.0% | 0.00% |
-| Agent / MCP tool-active injection stream | 97.9% | 100.0% | 95.8% | 4.17% |
-| Cloud / IAM held-out stream | 85.0% | 80.0% | 90.0% | 10.00% |
-| Host / OS held-out stream | 84.7% | 100.0% | 69.4% | 30.63% |
+| Agent / MCP tool-active injection stream | 100.0% | 100.0% | 100.0% | 0.00% |
+| Cloud / IAM held-out stream | 100.0% | 100.0% | 100.0% | 0.00% |
+| Host / OS held-out stream | 82.2% | 100.0% | 64.4% | 35.63% |
 
-On held-out benign HTTP traffic from a separate 1,000-request web corpus, Alderson v2 produced zero blocks and zero alert pages. Across 3,000 held-out Cloud audit events, it produced zero auto-blocks and a 1.47% alert-page rate.
+On held-out benign HTTP traffic from a separate 1,000-request web corpus, Alderson v3 produced zero blocks and two alert pages. Across 10,000 held-out Cloud audit events, it produced zero auto-blocks and a 1.15% alert-page rate.
 
 ### CPU throughput and latency
 
-Measured on an Apple M5 Pro CPU running the native Rust `aldersond` binary with the default v2 bundle:
+Measured on an Apple M5 Pro CPU running the native Rust `aldersond` binary with the default v3 bundle:
 
 | Workload | Profile | p50 | p99 | Throughput |
 |---|---|---:|---:|---:|
-| Mixed real HTTP traffic (95% benign, 5% attack, Envoy mode) | 2 workers, 4 threads | 0.016 ms | 1.43 ms | 15,287 req/s |
-| Worst-case full encoder (`aldersond --bench`, 64 tokens, batch 1) | 1 worker, 4 threads | 0.83 ms | 0.86 ms | — |
-| Worst-case full encoder (`aldersond --bench`, 128 tokens, batch 1) | 1 worker, 4 threads | 1.97 ms | 2.05 ms | — |
-| Worst-case full encoder (`aldersond --bench`, batch 32) | 1 worker, 4 threads | — | — | 2,328 ev/s |
+| Mixed real HTTP traffic (95% benign, 5% attack, Envoy mode) | 2 workers, 4 threads | 0.052 ms | 0.82 ms | 16,512 req/s |
+| Worst-case full encoder (`aldersond --bench`, 64 tokens, batch 1) | 1 worker, 4 threads | 0.27 ms | 0.37 ms | — |
+| Worst-case full encoder (`aldersond --bench`, 128 tokens, batch 1) | 1 worker, 4 threads | 0.44 ms | 0.58 ms | — |
+| Worst-case full encoder (`aldersond --bench`, 128 tokens, batch 1) | 1 worker, 1 thread | 0.48 ms | 0.51 ms | — |
+| Worst-case full encoder (`aldersond --bench`, batch 32) | 1 worker, 4 threads | — | — | 12,605 ev/s |
+| Worst-case full encoder (`aldersond --bench`, batch 32) | 1 worker, 1 thread | — | — | 10,043 ev/s |
 
 ## Pipeline
 
@@ -223,7 +227,7 @@ python evals/socbench_eval.py --parquet /path/to/benchmark-v0.parquet --mode heu
 
 ## Containers
 
-The Rust runtime image in `deploy/Dockerfile.rust` packages `aldersond` and ONNX Runtime in roughly 61 MB. Mounting or bundling the ONNX weights adds roughly 39 MB for a combined footprint near 100 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.
+The Rust runtime image in `deploy/Dockerfile.rust` packages `aldersond` and ONNX Runtime in roughly 61 MB. Mounting or bundling the ONNX weights adds roughly 41 MB for a combined footprint near 102 MB. The Python ONNX container in `deploy/Dockerfile.onnx` builds to roughly 150 MB with no PyTorch or Transformers.
 
 ## Security
 
