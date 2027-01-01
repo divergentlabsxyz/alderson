@@ -10,9 +10,10 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
@@ -25,6 +26,75 @@ use crate::engine::ScoreDecision;
 const DEFAULT_QUEUE_CAPACITY: usize = 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 3000;
 const DEFAULT_MAX_RETRIES: usize = 2;
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn has_unresolved_env_placeholder(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            if end > 0 {
+                return true;
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_blocked_metadata_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if matches!(
+        h.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "100.100.100.200"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "fd00:ec2::254"
+            | "instance-data"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200]
+            }
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                (segs[0] & 0xffc0) == 0xfe80
+                    || (segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254)
+            }
+        };
+    }
+    false
+}
+
+pub fn redact_webhook_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("unknown");
+            match u.port() {
+                Some(port) => format!("{}://{}:{}/<redacted>", u.scheme(), host, port),
+                None => format!("{}://{}/<redacted>", u.scheme(), host),
+            }
+        }
+        Err(_) => "<redacted>".to_string(),
+    }
+}
+
+fn escape_slack_mrkdwn(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -153,7 +223,7 @@ impl HookCounters {
 
 struct BuiltinHookSlot {
     config: HookConfig,
-    tx: mpsc::Sender<ScoreDecision>,
+    tx: RwLock<Option<mpsc::Sender<ScoreDecision>>>,
     counters: Arc<HookCounters>,
     cooldowns: Mutex<HashMap<(String, String, String), f64>>,
 }
@@ -166,6 +236,7 @@ struct CustomHookSlot {
 pub struct HookDispatcher {
     builtin: Vec<BuiltinHookSlot>,
     custom: Mutex<Vec<CustomHookSlot>>,
+    workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl HookDispatcher {
@@ -173,6 +244,7 @@ impl HookDispatcher {
         Self {
             builtin: Vec::new(),
             custom: Mutex::new(Vec::new()),
+            workers: Mutex::new(Vec::new()),
         }
     }
 
@@ -187,6 +259,10 @@ impl HookDispatcher {
     pub fn start(configs: Vec<HookConfig>, queue_capacity: Option<usize>) -> Result<Self> {
         let cap = queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY).max(16);
         let mut builtin = Vec::with_capacity(configs.len());
+        let mut workers = Vec::with_capacity(configs.len());
+        let allow_metadata = std::env::var("ALDERSON_ALLOW_METADATA_WEBHOOKS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
         for (idx, mut cfg) in configs.into_iter().enumerate() {
             if cfg.name.trim().is_empty() || cfg.name == "hook" {
@@ -209,6 +285,32 @@ impl HookDispatcher {
                 .map(|(k, v)| (k, expand_env_vars(&v)))
                 .collect();
 
+            if let Some(ref s) = cfg.secret {
+                if has_unresolved_env_placeholder(s) {
+                    return Err(anyhow!(
+                        "hook '{}' secret contains unresolved environment variable placeholder",
+                        cfg.name
+                    ));
+                }
+            }
+            if let Some(ref rk) = cfg.routing_key {
+                if has_unresolved_env_placeholder(rk) {
+                    return Err(anyhow!(
+                        "hook '{}' routing_key contains unresolved environment variable placeholder",
+                        cfg.name
+                    ));
+                }
+            }
+            for (hk, hv) in &cfg.headers {
+                if has_unresolved_env_placeholder(hv) {
+                    return Err(anyhow!(
+                        "hook '{}' header '{}' contains unresolved environment variable placeholder",
+                        cfg.name,
+                        hk
+                    ));
+                }
+            }
+
             match cfg.kind {
                 HookKind::Webhook => {
                     let url = cfg
@@ -216,10 +318,29 @@ impl HookDispatcher {
                         .as_deref()
                         .filter(|u| !u.trim().is_empty())
                         .ok_or_else(|| anyhow!("webhook hook '{}' requires a non-empty 'url'", cfg.name))?;
-                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    if has_unresolved_env_placeholder(url) {
+                        return Err(anyhow!(
+                            "webhook hook '{}' url contains unresolved environment variable placeholder",
+                            cfg.name
+                        ));
+                    }
+                    let parsed = reqwest::Url::parse(url).map_err(|e| {
+                        anyhow!("webhook hook '{}' has invalid url: {}", cfg.name, e)
+                    })?;
+                    if !matches!(parsed.scheme(), "http" | "https") {
                         return Err(anyhow!(
                             "webhook hook '{}' url must start with http:// or https://",
                             cfg.name
+                        ));
+                    }
+                    let host = parsed.host_str().ok_or_else(|| {
+                        anyhow!("webhook hook '{}' url must include a hostname", cfg.name)
+                    })?;
+                    if !allow_metadata && is_blocked_metadata_host(host) {
+                        return Err(anyhow!(
+                            "webhook hook '{}' targets blocked cloud metadata / link-local host '{}'",
+                            cfg.name,
+                            host
                         ));
                     }
                 }
@@ -249,20 +370,30 @@ impl HookDispatcher {
             match cfg.kind {
                 HookKind::Webhook => {
                     let client = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
                         .timeout(Duration::from_millis(cfg.timeout_ms.max(100)))
-                        .user_agent("aldersond/1.0.0")
+                        .user_agent(concat!("aldersond/", env!("CARGO_PKG_VERSION")))
                         .build()
                         .context("building webhook HTTP client")?;
-                    tokio::spawn(run_webhook_worker(worker_cfg, client, rx, worker_counters));
+                    workers.push(tokio::spawn(run_webhook_worker(
+                        worker_cfg,
+                        client,
+                        rx,
+                        worker_counters,
+                    )));
                 }
                 HookKind::Jsonl => {
-                    tokio::spawn(run_jsonl_worker(worker_cfg, rx, worker_counters));
+                    workers.push(tokio::spawn(run_jsonl_worker(
+                        worker_cfg,
+                        rx,
+                        worker_counters,
+                    )));
                 }
             }
 
             builtin.push(BuiltinHookSlot {
                 config: cfg,
-                tx,
+                tx: RwLock::new(Some(tx)),
                 counters,
                 cooldowns: Mutex::new(HashMap::new()),
             });
@@ -271,12 +402,30 @@ impl HookDispatcher {
         Ok(Self {
             builtin,
             custom: Mutex::new(Vec::new()),
+            workers: Mutex::new(workers),
         })
+    }
+
+    pub async fn shutdown_and_flush(&self, timeout: Duration) {
+        for slot in &self.builtin {
+            let mut guard = slot.tx.write().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.take();
+        }
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut wg = lock_unpoisoned(&self.workers);
+            std::mem::take(&mut *wg)
+        };
+        let _ = tokio::time::timeout(timeout, async move {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
     }
 
     #[allow(dead_code)]
     pub fn register_custom(&self, hook: Arc<dyn AlertHook>) {
-        self.custom.lock().unwrap().push(CustomHookSlot {
+        lock_unpoisoned(&self.custom).push(CustomHookSlot {
             hook,
             counters: Arc::new(HookCounters::default()),
         });
@@ -284,7 +433,7 @@ impl HookDispatcher {
 
     #[allow(dead_code)]
     pub fn configured_count(&self) -> usize {
-        self.builtin.len() + self.custom.lock().unwrap().len()
+        self.builtin.len() + lock_unpoisoned(&self.custom).len()
     }
 
     /// Non-blocking fan-out invoked from the scoring hot path.
@@ -348,47 +497,73 @@ impl HookDispatcher {
                     decision.entity_id.clone(),
                     decision.tier.clone(),
                 );
-                let mut cd = slot.cooldowns.lock().unwrap();
+                let mut cd = lock_unpoisoned(&slot.cooldowns);
                 if let Some(&last_ts) = cd.get(&key) {
-                    if (decision.ts - last_ts) < slot.config.cooldown_sec {
+                    let dt = decision.ts - last_ts;
+                    if (0.0..slot.config.cooldown_sec).contains(&dt) {
                         slot.counters.deduped.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                 }
                 if cd.len() >= 10_000 {
-                    cd.clear();
+                    let window = slot.config.cooldown_sec;
+                    let now_ts = decision.ts;
+                    cd.retain(|_, &mut ts| {
+                        let dt = now_ts - ts;
+                        dt >= 0.0 && dt < window
+                    });
+                    if cd.len() >= 10_000 {
+                        let mut by_ts: Vec<((String, String, String), f64)> =
+                            cd.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                        by_ts.sort_by(|a, b| {
+                            a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        for (old_k, _) in by_ts.into_iter().take(cd.len() / 2) {
+                            cd.remove(&old_k);
+                        }
+                    }
                 }
                 cd.insert(key, decision.ts);
             }
-            match slot.tx.try_send(decision.clone()) {
-                Ok(()) => {
-                    slot.counters.enqueued.fetch_add(1, Ordering::Relaxed);
-                    dispatched += 1;
-                }
-                Err(_) => {
-                    slot.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                }
+            let tx_guard = slot.tx.read().unwrap_or_else(|e| e.into_inner());
+            let sent_ok = match tx_guard.as_ref() {
+                Some(tx) => tx.try_send(decision.clone()).is_ok(),
+                None => false,
+            };
+            if sent_ok {
+                slot.counters.enqueued.fetch_add(1, Ordering::Relaxed);
+                dispatched += 1;
+            } else {
+                slot.counters.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        let custom_slots = self.custom.lock().unwrap();
-        for slot in custom_slots.iter() {
+        // Snapshot custom hooks and release mutex BEFORE invoking callbacks to prevent
+        // re-entrant deadlocks and scoring-thread serialization.
+        let custom_snapshot: Vec<(Arc<dyn AlertHook>, Arc<HookCounters>)> = {
+            let custom_slots = lock_unpoisoned(&self.custom);
+            custom_slots
+                .iter()
+                .map(|s| (Arc::clone(&s.hook), Arc::clone(&s.counters)))
+                .collect()
+        };
+        for (hook, counters) in custom_snapshot {
             if let Some(target_name) = only_hook {
-                if slot.hook.name() != target_name {
+                if hook.name() != target_name {
                     continue;
                 }
             }
-            if !bypass_filters && !slot.hook.matches(decision) {
+            if !bypass_filters && !hook.matches(decision) {
                 continue;
             }
-            slot.counters.enqueued.fetch_add(1, Ordering::Relaxed);
-            match slot.hook.on_decision(decision) {
+            counters.enqueued.fetch_add(1, Ordering::Relaxed);
+            match hook.on_decision(decision) {
                 Ok(()) => {
-                    slot.counters.delivered.fetch_add(1, Ordering::Relaxed);
+                    counters.delivered.fetch_add(1, Ordering::Relaxed);
                     dispatched += 1;
                 }
                 Err(_) => {
-                    slot.counters.failed.fetch_add(1, Ordering::Relaxed);
+                    counters.failed.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -407,7 +582,7 @@ impl HookDispatcher {
             dropped += slot.counters.dropped.load(Ordering::Relaxed);
             deduped += slot.counters.deduped.load(Ordering::Relaxed);
         }
-        let custom_slots = self.custom.lock().unwrap();
+        let custom_slots = lock_unpoisoned(&self.custom);
         for slot in custom_slots.iter() {
             delivered += slot.counters.delivered.load(Ordering::Relaxed);
             failed += slot.counters.failed.load(Ordering::Relaxed);
@@ -421,18 +596,38 @@ impl HookDispatcher {
         let mut hooks = Vec::new();
         for slot in &self.builtin {
             let mut safe_headers = HashMap::new();
-            for k in slot.config.headers.keys() {
+            for (k, v) in &slot.config.headers {
                 let lower = k.to_ascii_lowercase();
-                if lower.contains("auth") || lower.contains("token") || lower.contains("key") || lower.contains("secret") {
+                if lower.contains("auth")
+                    || lower.contains("token")
+                    || lower.contains("key")
+                    || lower.contains("secret")
+                    || lower.contains("cookie")
+                    || lower.contains("pass")
+                    || lower.contains("pwd")
+                    || lower.contains("cred")
+                    || lower.contains("session")
+                    || lower.contains("sig")
+                    || lower.contains("bearer")
+                {
                     safe_headers.insert(k.clone(), "***".to_string());
-                } else if let Some(v) = slot.config.headers.get(k) {
+                } else {
                     safe_headers.insert(k.clone(), v.clone());
                 }
             }
+            let target_display = match slot.config.kind {
+                HookKind::Webhook => slot
+                    .config
+                    .url
+                    .as_deref()
+                    .map(redact_webhook_url)
+                    .unwrap_or_default(),
+                HookKind::Jsonl => slot.config.path.clone().unwrap_or_default(),
+            };
             hooks.push(serde_json::json!({
                 "name": slot.config.name,
                 "type": slot.config.kind,
-                "target": slot.config.url.as_deref().or(slot.config.path.as_deref()).unwrap_or(""),
+                "target": target_display,
                 "format": slot.config.format.as_str(),
                 "tiers": slot.config.tiers,
                 "surfaces": slot.config.surfaces,
@@ -446,7 +641,7 @@ impl HookDispatcher {
             }));
         }
         {
-            let custom_slots = self.custom.lock().unwrap();
+            let custom_slots = lock_unpoisoned(&self.custom);
             for slot in custom_slots.iter() {
                 hooks.push(serde_json::json!({
                     "name": slot.hook.name(),
@@ -495,7 +690,7 @@ impl HookDispatcher {
                 slot.counters.deduped.load(Ordering::Relaxed),
             ));
         }
-        let custom_slots = self.custom.lock().unwrap();
+        let custom_slots = lock_unpoisoned(&self.custom);
         for slot in custom_slots.iter() {
             let name = escape_prom_label(slot.hook.name());
             out.push_str(&format!(
@@ -538,10 +733,16 @@ pub fn format_payload(
             } else {
                 decision.syntax_evidence.as_str()
             };
+            let tier_s = escape_slack_mrkdwn(&decision.tier);
+            let surf_s = escape_slack_mrkdwn(&decision.surface);
+            let ent_s = escape_slack_mrkdwn(&decision.entity_id);
+            let ten_s = escape_slack_mrkdwn(&decision.tenant_id);
+            let tgt_s = escape_slack_mrkdwn(&decision.target_id);
+            let ev_s = escape_slack_mrkdwn(evidence);
             serde_json::json!({
                 "text": format!(
                     "[Alderson] {} on {} (entity={}, tenant={})",
-                    decision.tier, decision.surface, decision.entity_id, decision.tenant_id
+                    tier_s, surf_s, ent_s, ten_s
                 ),
                 "blocks": [
                     {
@@ -554,12 +755,12 @@ pub fn format_payload(
                     {
                         "type": "section",
                         "fields": [
-                            {"type": "mrkdwn", "text": format!("*Tenant:*\n{}", decision.tenant_id)},
-                            {"type": "mrkdwn", "text": format!("*Entity:*\n{}", decision.entity_id)},
-                            {"type": "mrkdwn", "text": format!("*Surface:*\n{}", decision.surface)},
-                            {"type": "mrkdwn", "text": format!("*Target:*\n{}", decision.target_id)},
+                            {"type": "mrkdwn", "text": format!("*Tenant:*\n{}", ten_s)},
+                            {"type": "mrkdwn", "text": format!("*Entity:*\n{}", ent_s)},
+                            {"type": "mrkdwn", "text": format!("*Surface:*\n{}", surf_s)},
+                            {"type": "mrkdwn", "text": format!("*Target:*\n{}", tgt_s)},
                             {"type": "mrkdwn", "text": format!("*Score:*\n{:.3} ({:.2} ms)", decision.entity_score, decision.latency_ms)},
-                            {"type": "mrkdwn", "text": format!("*Evidence:*\n{}", evidence)}
+                            {"type": "mrkdwn", "text": format!("*Evidence:*\n{}", ev_s)}
                         ]
                     }
                 ]
@@ -649,7 +850,10 @@ pub fn expand_env_vars(input: &str) -> String {
 }
 
 fn escape_prom_label(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 async fn run_webhook_worker(
@@ -686,8 +890,15 @@ async fn run_webhook_worker(
         let mut ok = false;
         let attempts = cfg.max_retries + 1;
         for attempt in 0..attempts {
-            let mut req = client
-                .post(&url)
+            let mut req = client.post(&url);
+            for (k, v) in &cfg.headers {
+                let kl = k.to_ascii_lowercase();
+                if kl.starts_with("x-alderson-") || kl == "content-type" {
+                    continue;
+                }
+                req = req.header(k, v);
+            }
+            req = req
                 .header("Content-Type", "application/json")
                 .header("X-Alderson-Event", "alert")
                 .header("X-Alderson-Tier", &decision.tier)
@@ -696,9 +907,6 @@ async fn run_webhook_worker(
 
             if let Some(ref sig) = sig_header {
                 req = req.header("X-Alderson-Signature-256", sig);
-            }
-            for (k, v) in &cfg.headers {
-                req = req.header(k, v);
             }
 
             let retryable = match req.send().await {
@@ -804,6 +1012,18 @@ mod tests {
             latency_ms: 1.5,
             top_evidence: Vec::new(),
         }
+    }
+
+    #[test]
+    fn empty_status_json_returns_without_deadlocking() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A synchronous mutex deadlock cannot be interrupted by a Tokio timeout.
+        std::thread::spawn(move || tx.send(HookDispatcher::empty().status_json()).unwrap());
+        let status = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("empty dispatcher status did not return");
+        assert_eq!(status["configured"], 0);
+        assert_eq!(status["hooks"], serde_json::json!([]));
     }
 
     #[test]
@@ -987,23 +1207,22 @@ mod tests {
         assert_eq!(deduped, 1);
         assert_eq!(delivered, 3); // 1 webhook + 2 jsonl
 
-        let received = state.received.lock().unwrap();
-        assert_eq!(received.len(), 1);
-        let item = &received[0];
-        assert_eq!(item.custom, "alderson-ci");
-        let mut msg = Vec::new();
-        msg.extend_from_slice(item.ts.as_bytes());
-        msg.push(b'.');
-        msg.extend_from_slice(&item.body);
-        assert_eq!(item.sig, format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), &msg)));
+        {
+            let received = state.received.lock().unwrap();
+            assert_eq!(received.len(), 1);
+            let item = &received[0];
+            assert_eq!(item.custom, "alderson-ci");
+            let mut msg = Vec::new();
+            msg.extend_from_slice(item.ts.as_bytes());
+            msg.push(b'.');
+            msg.extend_from_slice(&item.body);
+            assert_eq!(item.sig, format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), &msg)));
 
-        let parsed: serde_json::Value = serde_json::from_slice(&item.body).unwrap();
-        assert_eq!(parsed["class_uid"], 2004);
-        assert_eq!(parsed["action"], "auto_block");
+            let parsed: serde_json::Value = serde_json::from_slice(&item.body).unwrap();
+            assert_eq!(parsed["class_uid"], 2004);
+            assert_eq!(parsed["action"], "auto_block");
+        }
 
-        // Regression test: status_json() and prometheus_lines() must never self-deadlock
-        let empty_status = HookDispatcher::empty().status_json();
-        assert_eq!(empty_status["configured"], 0);
         let status = dispatcher.status_json();
         assert_eq!(status["configured"], 2);
         assert_eq!(status["totals"]["delivered"], 3);
@@ -1016,6 +1235,135 @@ mod tests {
         assert_eq!(jsonl_lines.lines().count(), 2);
         let _ = std::fs::remove_file(&jsonl_path);
 
+        dispatcher.shutdown_and_flush(Duration::from_secs(2)).await;
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn webhook_security_redaction_metadata_blocking_and_non_reentrant_custom_hook() {
+        // 1. Metadata SSRF targets and unresolved ${ENV} placeholders are rejected
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://100.100.100.200/latest/meta-data/",
+            "https://hooks.slack.com/services/${ALDERSON_UNSET_VAR_XYZ}",
+        ] {
+            let err = HookDispatcher::start(
+                vec![HookConfig {
+                    name: "bad".to_string(),
+                    kind: HookKind::Webhook,
+                    url: Some(bad_url.to_string()),
+                    path: None,
+                    format: PayloadFormat::Ocsf,
+                    tiers: vec!["auto_block".to_string()],
+                    surfaces: Vec::new(),
+                    tenants: Vec::new(),
+                    headers: HashMap::new(),
+                    secret: None,
+                    routing_key: None,
+                    timeout_ms: 1000,
+                    max_retries: 0,
+                    cooldown_sec: 0.0,
+                }],
+                Some(16),
+            );
+            assert!(err.is_err(), "expected rejection for url: {}", bad_url);
+        }
+
+        // Unresolved secret placeholder must fail fast
+        let bad_secret = HookDispatcher::start(
+            vec![HookConfig {
+                name: "bad-secret".to_string(),
+                kind: HookKind::Webhook,
+                url: Some("https://example.com/hook".to_string()),
+                path: None,
+                format: PayloadFormat::Ocsf,
+                tiers: vec!["auto_block".to_string()],
+                surfaces: Vec::new(),
+                tenants: Vec::new(),
+                headers: HashMap::new(),
+                secret: Some("${ALDERSON_MISSING_SECRET_XYZ}".to_string()),
+                routing_key: None,
+                timeout_ms: 1000,
+                max_retries: 0,
+                cooldown_sec: 0.0,
+            }],
+            Some(16),
+        );
+        assert!(bad_secret.is_err());
+
+        // 2. Redact webhook URL paths/tokens and sensitive headers in status_json()
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".to_string(), "Bearer super-secret".to_string());
+        hdrs.insert("Cookie".to_string(), "sid=abc123".to_string());
+        hdrs.insert("X-Custom-Source".to_string(), "alderson-test".to_string());
+        let d = HookDispatcher::start(
+            vec![HookConfig {
+                name: "slack".to_string(),
+                kind: HookKind::Webhook,
+                url: Some("https://hooks.slack.com/services/T000/B000/SECRET_TOKEN?foo=bar".to_string()),
+                path: None,
+                format: PayloadFormat::Slack,
+                tiers: vec!["auto_block".to_string()],
+                surfaces: Vec::new(),
+                tenants: Vec::new(),
+                headers: hdrs,
+                secret: None,
+                routing_key: None,
+                timeout_ms: 1000,
+                max_retries: 0,
+                cooldown_sec: 0.0,
+            }],
+            Some(16),
+        )
+        .unwrap();
+        let st = d.status_json();
+        let target = st["hooks"][0]["target"].as_str().unwrap();
+        assert_eq!(target, "https://hooks.slack.com/<redacted>");
+        assert!(!target.contains("SECRET_TOKEN"));
+        assert_eq!(st["hooks"][0]["headers"]["Authorization"], "***");
+        assert_eq!(st["hooks"][0]["headers"]["Cookie"], "***");
+        assert_eq!(st["hooks"][0]["headers"]["X-Custom-Source"], "alderson-test");
+        d.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        // 3. Slack mrkdwn escaping and Prometheus newline label escaping
+        let mut tricky = sample_decision("auto_block", "http_waf", "acme&co", 200.0);
+        tricky.entity_id = "<https://evil.test|click>".to_string();
+        let slack = format_payload(&tricky, PayloadFormat::Slack, None);
+        assert!(slack["text"].as_str().unwrap().contains("&lt;https://evil.test|click&gt;"));
+        assert!(slack["text"].as_str().unwrap().contains("acme&amp;co"));
+        assert_eq!(escape_prom_label("hook\n\"x\""), "hook\\n\\\"x\\\"");
+
+        // 4. Custom AlertHook calling status_json() re-entrantly must NOT deadlock
+        struct ReentrantHook {
+            parent: std::sync::Weak<HookDispatcher>,
+            hits: AtomicU64,
+        }
+        impl AlertHook for ReentrantHook {
+            fn name(&self) -> &str {
+                "reentrant"
+            }
+            fn kind(&self) -> &str {
+                "custom"
+            }
+            fn matches(&self, _decision: &ScoreDecision) -> bool {
+                true
+            }
+            fn on_decision(&self, _decision: &ScoreDecision) -> Result<()> {
+                if let Some(p) = self.parent.upgrade() {
+                    let _ = p.status_json();
+                }
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let disp = Arc::new(HookDispatcher::empty());
+        let rh = Arc::new(ReentrantHook {
+            parent: Arc::downgrade(&disp),
+            hits: AtomicU64::new(0),
+        });
+        disp.register_custom(rh.clone());
+        disp.emit(&sample_decision("auto_block", "http_waf", "acme", 300.0));
+        assert_eq!(rh.hits.load(Ordering::SeqCst), 1);
     }
 }

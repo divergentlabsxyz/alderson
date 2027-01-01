@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from alderson.calibration import extract_log_template
-from alderson.syntax_verifier import verify_http_syntax
+from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 CONTEXT_FEATURE_DIM = 40
 
 _PRIV_OR_SECRET_RE = re.compile(
-    r"(?i)(?:secretsmanager:|kms:|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole|Consent)|"
+    r"(?i)(?:secretsmanager:|kms:(?:Decrypt|ScheduleKeyDeletion|DisableKey)|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole|Consent)|"
+    r"cloudtrail:(?:DeleteTrail|StopLogging|UpdateTrail|PutEventSelectors)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount|UpdateDetector)|"
+    r"config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder)|"
     r"keyvault|SecretGet|SecretList|AddServicePrincipalCredentials|exec_shell|chmod\s+\+x|sudo\b|"
     r"/etc/shadow|lsass|mimikatz|export_db|dump_secrets|grant_role|modify_policy)"
 )
@@ -38,7 +41,7 @@ class EventContextMeta:
     """Optional event metadata attached to incoming telemetry."""
 
     entity_id: str = "anon"
-    ts: float = 0.0
+    ts: float = field(default_factory=time.time)
     surface: str = "auto"
     tenant_id: str = "default"
     target_id: str | None = None
@@ -52,6 +55,10 @@ class EventContextMeta:
     mcp_untrusted_arg_sink: bool = False
     mcp_secret_exfil_sink: bool = False
     mcp_schema_or_priv_drift: bool = False
+
+    def __post_init__(self) -> None:
+        if self.ts is None:
+            self.ts = time.time()
 
 
 _TARGET_POD_RE = re.compile(r"\bpod=([^\s|]+)")
@@ -177,13 +184,28 @@ class OnlineBaselineTracker:
         for bg, cnt in state.get("op_transitions", []):  # type: ignore[union-attr]
             self._op_transitions[str(bg)] = int(cnt)
 
-    def extract_and_update(self, canonical_text: str, meta: EventContextMeta) -> tuple[np.ndarray, float]:
+    def extract_and_update(
+        self,
+        canonical_text: str,
+        meta: EventContextMeta,
+        *,
+        raw_text: str = "",
+    ) -> tuple[np.ndarray, float]:
         vec = np.zeros(CONTEXT_FEATURE_DIM, dtype=np.float32)
         surface = detect_surface(canonical_text, meta.surface)
         tmpl = extract_log_template(canonical_text)
+        sql_in_prose = is_sql_in_prose_context(
+            canonical_text,
+            raw_text=raw_text,
+            route_expected_prose=meta.route_expected_prose,
+        )
 
         if surface in {"http_waf", "mcp_agent"}:
-            v = verify_http_syntax(canonical_text)
+            v = verify_http_syntax(
+                canonical_text,
+                raw_text=raw_text,
+                route_expected_prose=meta.route_expected_prose,
+            )
             if v.is_exploit:
                 joined = v.evidence
                 if "sqli:" in joined:
@@ -198,9 +220,9 @@ class OnlineBaselineTracker:
                     vec[4] = 1.0
                 if "ssrf:" in joined:
                     vec[5] = 1.0
-                if "nosql:" in joined or "ldap:" in joined or "proto:" in joined:
+                if any(tok in joined for tok in ("nosql:", "ldap:", "proto:", "protocol:", "scanner:", "graphql:")):
                     vec[6] = 1.0
-                if "crlf:" in joined or "evasion:" in joined:
+                if any(tok in joined for tok in ("crlf_mail:", "crlf:", "evasion:")):
                     vec[7] = 1.0
 
         ent = self._entities.get(meta.entity_id)
@@ -247,7 +269,7 @@ class OnlineBaselineTracker:
         vec[18] = float(min(1.0, math.log1p(g_cnt) / 10.0))
         vec[19] = float(1.0 / (1.0 + 0.5 * e_op_cnt))
         vec[20] = float(min(1.0, math.log1p(age_days) / 5.5))
-        vec[21] = 1.0 if (bool(_AUTOMATION_ROLE_RE.search(meta.entity_role)) or meta.route_expected_prose) else 0.0
+        vec[21] = 1.0 if (bool(_AUTOMATION_ROLE_RE.search(meta.entity_role)) or meta.route_expected_prose or sql_in_prose) else 0.0
         vec[22] = float(np.clip(meta.asset_criticality, 0.0, 1.0))
 
         vec[23] = float(min(1.0, math.log1p(dt_sec) / 8.0))
@@ -306,3 +328,10 @@ class OnlineBaselineTracker:
         vec[39] = 1.0 if meta.mcp_schema_or_priv_drift else 0.0
 
         return vec, dt_sec
+
+    def recent_denied_1m(self, entity_id: str, ts: float) -> int:
+        ent = self._entities.get(entity_id)
+        if ent is None:
+            return 0
+        cutoff_1m = ts - 60.0
+        return sum(1 for t_ev, _, _, er, _ in ent.win_events if er and t_ev >= cutoff_1m)

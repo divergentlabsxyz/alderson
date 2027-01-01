@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import signal
+import struct
 import threading
 import time
 import zlib
@@ -40,7 +42,7 @@ from alderson.features import (
     extract_target_id,
 )
 from alderson.hooks import AlertHook, CallbackHook, HookConfig, HookDispatcher
-from alderson.syntax_verifier import verify_http_syntax
+from alderson.syntax_verifier import is_sql_in_prose_context, verify_http_syntax
 
 STAGE_NAMES: tuple[str, ...] = (
     "recon",
@@ -56,6 +58,10 @@ STAGE_NAMES: tuple[str, ...] = (
 _READONLY_METADATA_OP_RE = re.compile(
     r"(?i)op=(?:sts:GetCallerIdentity|iam:ListRoles|iam:GetRole|s3:ListBuckets|ec2:DescribeInstances|"
     r"kms:ListKeys|keyvault:SecretList|vault:list|healthcheck)"
+)
+_CLOUD_AUDIT_TAMPER_RE = re.compile(
+    r"(?i)\bop=(?:cloudtrail:(?:DeleteTrail|StopLogging)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount)|"
+    r"config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder))\b"
 )
 
 
@@ -81,6 +87,10 @@ class AldersonConfig:
     allowlisted_entities: list[str] = field(default_factory=list)
     entity_page_threshold: float | None = None
     inline_threshold: float | None = None
+    inline_neural_block_threshold: float | None = None
+    inline_neural_solo_threshold: float | None = None
+    prefilter_concordance_threshold: float | None = None
+    enable_neural_auto_block: bool = True
     stage_prob_thr: float = 0.45
     load_snapshot_path: str | None = None
     enable_rate_normalization: bool = True
@@ -183,7 +193,7 @@ class AldersonDecision:
             "confidence_score": int(round(max(0.0, min(100.0, (1.0 - self.tail_p) * 100.0)))),
             "metadata": {
                 "version": "1.3.0",
-                "product": {"name": "Alderson", "vendor_name": "alderson", "version": "1.0.0"},
+                "product": {"name": "Alderson", "vendor_name": "alderson", "version": "3.0.0"},
                 "tenant_uid": self.tenant_id,
             },
             "finding_info": {
@@ -219,6 +229,109 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _safe_bundle_path(bundle_dir: Path, rel: str) -> Path:
+    s = str(rel or "").strip()
+    if not s:
+        raise ValueError("Manifest contains an empty artifact filename")
+    p = Path(s)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Manifest artifact path escapes bundle directory: {s!r}")
+    root = bundle_dir.resolve()
+    full = (bundle_dir / p).resolve()
+    try:
+        full.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Manifest artifact path escapes bundle directory: {s!r}") from exc
+    return full
+
+
+def _verify_manifest_sha256(digests: dict[str, Any], fname: str, fpath: Path) -> None:
+    expected = str(digests.get(fname) or "").strip()
+    if len(expected) != 64 or not all(ch in "0123456789abcdefABCDEF" for ch in expected):
+        raise ValueError(f"Manifest sha256 missing or invalid digest for required artifact {fname!r}")
+    got = _sha256_file(fpath)
+    if got.lower() != expected.lower():
+        raise ValueError(f"SHA-256 integrity mismatch for {fpath}")
+
+
+def _head_tail_utf8_py(text: str, max_bytes: int) -> str:
+    raw_b = text.encode("utf-8")
+    if len(raw_b) <= max_bytes:
+        return text
+    head_n = int(max_bytes * 0.65)
+    tail_n = max(32, max_bytes - head_n - 5)
+    head_s = raw_b[:head_n].decode("utf-8", errors="ignore")
+    tail_s = raw_b[-tail_n:].decode("utf-8", errors="ignore")
+    return f"{head_s} ... {tail_s}"
+
+
+class _Stage1PrefilterPy:
+    """Pure-NumPy bit-exact parity loader for `stage1_prefilter.bin` (131 KB FP16 FNV-1a linear cascade)."""
+
+    _FNV_OFFSET = 2166136261
+    _FNV_PRIME = 16777619
+
+    def __init__(self, path: Path, override_safe_thr: float | None = None) -> None:
+        raw = path.read_bytes()
+        if len(raw) < 16 or raw[:4] != b"ALPF":
+            raise ValueError(f"Invalid stage1_prefilter header in {path}")
+        dim, bias, file_thr = struct.unpack("<Iff", raw[4:16])
+        if dim == 0 or (dim & (dim - 1)) != 0 or dim > (1 << 24):
+            raise ValueError(f"Invalid stage1_prefilter dim={dim} in {path}: expected power of two <= 2^24")
+        if len(raw) != 16 + dim * 2:
+            raise ValueError(f"stage1_prefilter size mismatch in {path}")
+        self.dim = int(dim)
+        self.mask = self.dim - 1
+        self.bias = float(bias)
+        self.safe_threshold = float(override_safe_thr) if override_safe_thr is not None else float(file_thr)
+        self.weights = np.frombuffer(raw[16:], dtype=np.float16).astype(np.float32)
+
+    def score_canon(self, canon: str) -> float:
+        raw_b = canon.encode("utf-8", errors="ignore")[:1024]
+        b = bytes((c + 32) if (65 <= c <= 90) else c for c in raw_b)
+        n = len(b)
+        counts: dict[int, float] = {}
+        mask = self.mask
+        fnv_off = self._FNV_OFFSET
+        fnv_p = self._FNV_PRIME
+
+        for ng in (3, 4, 5):
+            if n < ng:
+                continue
+            for i in range(n - ng + 1):
+                h = ((fnv_off ^ ng) * fnv_p) & 0xFFFFFFFF
+                for j in range(i, i + ng):
+                    h = ((h ^ b[j]) * fnv_p) & 0xFFFFFFFF
+                idx = h & mask
+                sign = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+                counts[idx] = counts.get(idx, 0.0) + sign
+
+        start = -1
+        for i in range(n + 1):
+            is_tok = i < n and (48 <= b[i] <= 57 or 97 <= b[i] <= 122 or b[i] in (95, 45, 46, 47))
+            if is_tok and start == -1:
+                start = i
+            elif not is_tok and start != -1:
+                if 2 <= (i - start) <= 48:
+                    h = ((fnv_off ^ 1) * fnv_p) & 0xFFFFFFFF
+                    for j in range(start, i):
+                        h = ((h ^ b[j]) * fnv_p) & 0xFFFFFFFF
+                    idx = h & mask
+                    sign = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+                    counts[idx] = counts.get(idx, 0.0) + 1.5 * sign
+                start = -1
+
+        if not counts:
+            return self.bias
+        dot = 0.0
+        norm_sq = 0.0
+        w = self.weights
+        for idx, val in counts.items():
+            dot += val * float(w[idx])
+            norm_sq += val * val
+        return float(self.bias + dot / math.sqrt(norm_sq)) if norm_sq > 1e-16 else self.bias
+
+
 class AldersonEngine:
     """Zero-PyTorch ONNX Runtime inference engine."""
 
@@ -238,30 +351,54 @@ class AldersonEngine:
             raise FileNotFoundError(f"ONNX bundle manifest not found: {manifest_p}")
         self.manifest: dict[str, Any] = json.loads(manifest_p.read_text(encoding="utf-8"))
 
-        enc_file = self.manifest["int8_encoder"] if precision == "int8" else self.manifest["default_encoder"]
-        step_file = self.manifest["state_step"]
-        tok_file = self.manifest["tokenizer"]
+        enc_file = str(self.manifest["int8_encoder"] if precision == "int8" else self.manifest["default_encoder"])
+        step_file = str(self.manifest["state_step"])
+        tok_file = str(self.manifest["tokenizer"])
 
-        self.encoder_path = self.bundle_dir / enc_file
-        self.step_path = self.bundle_dir / step_file
-        self.tokenizer_path = self.bundle_dir / tok_file
+        self.encoder_path = _safe_bundle_path(self.bundle_dir, enc_file)
+        self.step_path = _safe_bundle_path(self.bundle_dir, step_file)
+        self.tokenizer_path = _safe_bundle_path(self.bundle_dir, tok_file)
         self.precision = precision
 
         if verify_sha256:
             digests = self.manifest.get("sha256", {})
+            if not isinstance(digests, dict):
+                raise ValueError("Manifest sha256 section missing or invalid")
             for fname, fpath in ((enc_file, self.encoder_path), (step_file, self.step_path), (tok_file, self.tokenizer_path)):
-                expected = digests.get(fname)
-                if expected and _sha256_file(fpath) != expected:
-                    raise ValueError(f"SHA-256 integrity mismatch for {fpath}")
+                _verify_manifest_sha256(digests, fname, fpath)
 
         self.embed_dim = int(self.manifest["embed_dim"])
         self.ctx_dim = int(self.manifest["ctx_dim"])
         self.num_heads = int(self.manifest["num_heads"])
         self.head_state_dim = int(self.manifest["head_state_dim"])
         self.max_length = int(self.manifest["max_length"])
+        if not (1 <= self.ctx_dim <= 40):
+            raise ValueError(f"Invalid manifest ctx_dim={self.ctx_dim} (expected 1..40)")
+        if not (1 <= self.max_length <= 2048):
+            raise ValueError(f"Invalid manifest max_length={self.max_length} (expected 1..2048)")
+        if self.embed_dim <= 0 or self.num_heads <= 0 or self.head_state_dim <= 0:
+            raise ValueError("Invalid manifest tensor dimensions")
         self.fixed_buckets = sorted(int(b) for b in self.manifest.get("fixed_buckets", [64, 128, 256]))
         self.default_threshold = float(self.manifest.get("default_threshold", -1.5))
         self.inline_threshold = float(self.manifest.get("inline_threshold", -0.063))
+        raw_nb = self.manifest.get("inline_neural_block_threshold")
+        self.inline_neural_block_threshold: float | None = float(raw_nb) if raw_nb is not None else None
+        raw_solo = self.manifest.get("inline_neural_solo_threshold")
+        self.inline_neural_solo_threshold: float | None = float(raw_solo) if raw_solo is not None else None
+        raw_pfc = self.manifest.get("prefilter_concordance_threshold")
+        self.prefilter_concordance_threshold: float | None = float(raw_pfc) if raw_pfc is not None else None
+        self.prefilter: _Stage1PrefilterPy | None = None
+        pf_name = self.manifest.get("stage1_prefilter")
+        if pf_name:
+            pf_path = _safe_bundle_path(self.bundle_dir, str(pf_name))
+            if not pf_path.exists():
+                raise FileNotFoundError(f"Manifest declares stage1_prefilter {pf_name!r} but file is missing: {pf_path}")
+            if verify_sha256:
+                _verify_manifest_sha256(self.manifest.get("sha256", {}), str(pf_name), pf_path)
+            raw_pfs = self.manifest.get("prefilter_safe_threshold")
+            self.prefilter = _Stage1PrefilterPy(
+                pf_path, override_safe_thr=float(raw_pfs) if raw_pfs is not None else None
+            )
 
         self.tokenizer = Tokenizer.from_file(str(self.tokenizer_path))
         self.tokenizer.enable_truncation(max_length=self.max_length)
@@ -289,10 +426,11 @@ class AldersonEngine:
                 return b
         return self.max_length
 
-    def encode_texts(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    def encode_texts(self, texts: list[str], max_tokens: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        cap = max(16, min(int(max_tokens), self.max_length)) if max_tokens is not None else self.max_length
         encs = self.tokenizer.encode_batch(texts)
-        max_len = max((len(e.ids) for e in encs), default=1)
-        bucket = self._pick_bucket(max_len)
+        max_len = max((min(len(e.ids), cap) for e in encs), default=1)
+        bucket = min(self._pick_bucket(max_len), cap)
         B = len(encs)
         ids = np.full((B, bucket), self.pad_id, dtype=np.int64)
         mask = np.zeros((B, bucket), dtype=np.int64)
@@ -301,6 +439,8 @@ class AldersonEngine:
             if n > 0:
                 ids[i, :n] = e.ids[:n]
                 mask[i, :n] = e.attention_mask[:n]
+                if len(e.ids) > bucket and n > 1:
+                    ids[i, n - 1] = e.ids[-1]
         u, zb = self.enc_sess.run(None, {"input_ids": ids, "attention_mask": mask})
         return np.asarray(u, dtype=np.float32), np.asarray(zb, dtype=np.float32).reshape(-1)
 
@@ -531,6 +671,12 @@ class AldersonSidecar:
             cfg.entity_page_threshold = float(self.engine.default_threshold)
         if cfg.inline_threshold is None:
             cfg.inline_threshold = float(self.engine.inline_threshold)
+        if cfg.inline_neural_block_threshold is None:
+            cfg.inline_neural_block_threshold = self.engine.inline_neural_block_threshold
+        if cfg.inline_neural_solo_threshold is None:
+            cfg.inline_neural_solo_threshold = self.engine.inline_neural_solo_threshold
+        if cfg.prefilter_concordance_threshold is None:
+            cfg.prefilter_concordance_threshold = self.engine.prefilter_concordance_threshold
 
         self._lock = threading.RLock()
         self._tenants: OrderedDict[str, _TenantRuntimeState] = OrderedDict()
@@ -644,14 +790,23 @@ class AldersonSidecar:
         p_val = max(1e-6, min(1.0, p_val))
         return p_val, float(0.5 * (p_val ** -0.5))
 
-    def _stratum_threshold(self, t_ctx: _TenantRuntimeState, stratum: str) -> tuple[float, float]:
+    def _stratum_threshold(
+        self,
+        t_ctx: _TenantRuntimeState,
+        stratum: str,
+        surface: str | None = None,
+    ) -> tuple[float, float]:
         base_thr = max(0.0, float(self.cfg.entity_page_threshold))  # type: ignore[arg-type]
+        thr_off = 0.0
+        if self.cfg.enable_feedback_controller:
+            thr_off = t_ctx.controller.get_offset(stratum)
+            if thr_off == 0.0 and surface:
+                thr_off = t_ctx.controller.get_offset(surface)
         if not t_ctx.shadow_fitted:
-            return base_thr, 0.0
+            return float(base_thr + thr_off), float(thr_off)
         q99 = t_ctx.calibrator.threshold(alpha=0.01, stratum=stratum)
         if not np.isfinite(q99):
-            return base_thr, 0.0
-        thr_off = t_ctx.controller.get_offset(stratum) if self.cfg.enable_feedback_controller else 0.0
+            return float(base_thr + thr_off), float(thr_off)
         if t_ctx.calibrator.ref_size(stratum) >= 100:
             thr = float(max(-2.0, q99))
         else:
@@ -676,10 +831,10 @@ class AldersonSidecar:
         stage_logits_row: np.ndarray,
         baseline_dist: float,
         latency_ms: float,
+        sql_in_prose: bool = False,
     ) -> AldersonDecision:
         stratum = _extract_stratum(canon, surface, dt_sec=dt_sec)
         tmpl = extract_log_template(canon)
-        inline_thr = float(self.cfg.inline_threshold)  # type: ignore[arg-type]
 
         is_specific_asset = target_id.startswith(("pod:", "host:", "res:"))
         if self.cfg.enable_target_correlation and is_specific_asset and (syntax_hit or ev_score >= 0.0):
@@ -703,7 +858,7 @@ class AldersonSidecar:
                 self.finalize_shadow_warmup(tenant_id=t_ctx.tenant_id)
                 in_shadow = False
 
-        ent_thr, thr_off = self._stratum_threshold(t_ctx, stratum)
+        ent_thr, thr_off = self._stratum_threshold(t_ctx, stratum, surface=surface)
         decision_score = cal_score if (t_ctx.shadow_fitted and self.cfg.enable_rate_normalization) else eff_ent_score
 
         if t_ctx.shadow_fitted:
@@ -712,11 +867,15 @@ class AldersonSidecar:
         else:
             p_val, e_val = self._fallback_p_e(decision_score, ent_thr)
 
+        is_benign_sql_prose = bool(sql_in_prose and not syntax_hit)
         is_fanin_target = target_id.startswith(("route:", "pod:", "host:", "res:"))
         is_suspicious_ev = bool(
-            syntax_hit
-            or (meta.http_status is not None and meta.http_status in (401, 403))
-            or (decision_score >= max(1.0, ent_thr) and (not t_ctx.shadow_fitted or p_val <= 0.015))
+            (not is_benign_sql_prose)
+            and (
+                syntax_hit
+                or (meta.http_status is not None and meta.http_status in (401, 403))
+                or (decision_score >= max(1.0, ent_thr) and (not t_ctx.shadow_fitted or p_val <= 0.015))
+            )
         )
         if self.cfg.enable_target_correlation and is_fanin_target and not in_shadow:
             n_susp_actors, n_all_actors = t_ctx.target_fanin.record_and_count(
@@ -735,7 +894,7 @@ class AldersonSidecar:
         if dist_fanin_alert:
             self.distributed_fanin_alerts += 1
 
-        if not syntax_hit and decision_score < ent_thr - 1.2:
+        if is_benign_sql_prose or (not syntax_hit and decision_score < ent_thr - 1.2):
             e_val = min(e_val, 1.0)
 
         risk_dec = t_ctx.entity_risk.update(
@@ -776,14 +935,58 @@ class AldersonSidecar:
         p_gate_direct = max(self.cfg.alpha_entity * 10.0, 0.015, min_p_stratum * 1.05)
         p_gate_persist = max(self.cfg.alpha_entity * 15.0, 0.02, min_p_stratum * 1.05)
 
+        is_cloud_audit_tamper = (
+            surface == "cloud_iam"
+            and "status=Failure" not in canon
+            and bool(_CLOUD_AUDIT_TAMPER_RE.search(canon))
+        )
+        is_http_auth_bruteforce = (
+            surface == "http_waf"
+            and meta.http_status in (401, 403)
+            and t_ctx.baseline_tracker.recent_denied_1m(meta.entity_id, meta.ts) >= 10
+        )
+
+        if (
+            self.cfg.enable_neural_auto_block
+            and self.cfg.inline_neural_block_threshold is not None
+            and surface == "http_waf"
+            and not is_benign_sql_prose
+            and not is_readonly_automation
+        ):
+            nb_thr = float(self.cfg.inline_neural_block_threshold)
+            if self.cfg.inline_neural_solo_threshold is not None and self.engine.prefilter is not None:
+                solo_thr = float(self.cfg.inline_neural_solo_threshold)
+                pf_scale = max(
+                    0.5,
+                    2.0 if self.cfg.prefilter_concordance_threshold is None else float(self.cfg.prefilter_concordance_threshold),
+                )
+                slope = max(0.20, min(0.80, (solo_thr - nb_thr) / pf_scale))
+                pf_s = self.engine.prefilter.score_canon(canon)
+                if pf_s >= 0.0:
+                    neural_auto_block = (base_score >= nb_thr + thr_off) and (
+                        (base_score + slope * min(2.5, max(0.0, pf_s))) >= solo_thr + thr_off
+                    )
+                else:
+                    neural_auto_block = (pf_s >= -1.5) and (base_score >= solo_thr + 1.1 + thr_off)
+            else:
+                neural_auto_block = base_score >= nb_thr + thr_off
+        else:
+            neural_auto_block = False
+
         if risk_dec.tier == AlertTier.ALLOWLISTED:
             tier = AlertTier.ALLOWLISTED
         elif in_shadow:
             tier = AlertTier.WATCH
-        elif syntax_hit and (base_score >= inline_thr or ev_score >= ent_thr):
+        elif sql_in_prose and not syntax_hit:
+            tier = AlertTier.ALLOW
+        elif syntax_hit or neural_auto_block:
             tier = AlertTier.AUTO_BLOCK
+            if not syntax_hit and not syntax_evidence:
+                syntax_evidence = f"neural:high_conf(z={base_score:.2f})"
         elif (
             dist_fanin_alert
+            or is_cloud_audit_tamper
+            or is_http_auth_bruteforce
             or risk_dec.tier == AlertTier.INCIDENT_PAGE
             or (allow_direct_page and strong_direct_page and (not t_ctx.shadow_fitted or p_val <= p_gate_direct))
             or (allow_persistent_page and persistent_page and (not t_ctx.shadow_fitted or p_val <= p_gate_persist))
@@ -805,7 +1008,9 @@ class AldersonSidecar:
         prev_ent_s = t_ctx.state_store.get_last_ent_score(meta.entity_id)
         delta_ent_s = float(eff_ent_score - prev_ent_s)
         top_stage = active_stages[0][0] if active_stages else "none"
-        if syntax_hit or is_borderline_hi or delta_ent_s >= 0.5 or ev_score >= ent_thr - 1.5:
+        if not (sql_in_prose and not syntax_hit) and (
+            syntax_hit or is_borderline_hi or delta_ent_s >= 0.5 or ev_score >= ent_thr - 1.5
+        ):
             t_ctx.state_store.record_evidence(
                 meta.entity_id,
                 {
@@ -855,7 +1060,11 @@ class AldersonSidecar:
             threshold_offset=float(thr_off),
             top_evidence=top_ev_out,
         )
-        t_ctx.state_store.update_summary(meta.entity_id, eff_ent_score, is_high_risk=is_borderline_hi)
+        t_ctx.state_store.update_summary(
+            meta.entity_id,
+            eff_ent_score,
+            is_high_risk=bool(is_borderline_hi and not (sql_in_prose and not syntax_hit)),
+        )
         return dec
 
     def score_batch(self, events: list[tuple[str, EventContextMeta]]) -> list[AldersonDecision]:
@@ -872,6 +1081,7 @@ class AldersonSidecar:
             dt_list: list[float] = []
             syntax_hits: list[bool] = []
             syntax_evs: list[str] = []
+            sql_prose_flags: list[bool] = []
 
             for raw_text, meta in events:
                 t_ctx = self._get_tenant(meta.tenant_id)
@@ -879,43 +1089,82 @@ class AldersonSidecar:
                 canon = canonicalize_log(raw_text)
                 surf = detect_surface(canon, meta.surface)
                 tgt = extract_target_id(canon, surf, explicit_target=meta.target_id)
-                f_vec, dt_sec = t_ctx.baseline_tracker.extract_and_update(canon, meta)
+                f_vec, dt_sec = t_ctx.baseline_tracker.extract_and_update(canon, meta, raw_text=raw_text)
+                sql_prose = is_sql_in_prose_context(
+                    canon,
+                    raw_text=raw_text,
+                    route_expected_prose=meta.route_expected_prose,
+                )
                 canons.append(canon)
                 surfaces.append(surf)
                 targets.append(tgt)
                 f_list.append(f_vec)
                 dt_list.append(dt_sec)
+                sql_prose_flags.append(sql_prose)
                 if surf in {"http_waf", "mcp_agent"}:
-                    v = verify_http_syntax(canon)
+                    v = verify_http_syntax(
+                        canon,
+                        raw_text=raw_text,
+                        route_expected_prose=meta.route_expected_prose,
+                    )
                     syntax_hits.append(bool(v.is_auto_blockable))
                     syntax_evs.append(v.evidence if v.is_auto_blockable else "")
                 else:
                     syntax_hits.append(False)
                     syntax_evs.append("")
 
-            uniq_texts: list[str] = []
-            text_to_uid: dict[str, int] = {}
-            scatter = np.empty(N, dtype=np.int64)
-            for i, c in enumerate(canons):
-                uid = text_to_uid.get(c)
-                if uid is None:
-                    uid = len(uniq_texts)
-                    text_to_uid[c] = uid
-                    uniq_texts.append(c)
-                scatter[i] = uid
+            # Split unique canonical texts by surface token cap (`96` for http_waf, full `max_length`
+            # otherwise) so mixed batches keep per-surface truncation parity with single-event scoring.
+            uniq_http_texts: list[str] = []
+            http_text_to_uid: dict[str, int] = {}
+            uniq_other_texts: list[str] = []
+            other_text_to_uid: dict[str, int] = {}
+            item_enc_ref: list[tuple[bool, int]] = []
+            for c, s in zip(canons, surfaces):
+                if s == "http_waf":
+                    uid = http_text_to_uid.get(c)
+                    if uid is None:
+                        uid = len(uniq_http_texts)
+                        http_text_to_uid[c] = uid
+                        uniq_http_texts.append(c)
+                    item_enc_ref.append((True, uid))
+                else:
+                    uid = other_text_to_uid.get(c)
+                    if uid is None:
+                        uid = len(uniq_other_texts)
+                        other_text_to_uid[c] = uid
+                        uniq_other_texts.append(c)
+                    item_enc_ref.append((False, uid))
 
-            u_uniq, zb_uniq = self.engine.encode_texts(uniq_texts)
-            u_all = u_uniq[scatter]
-            zb_all = zb_uniq[scatter]
-            f_all = np.stack(f_list, axis=0)
-            dt_all = np.asarray(dt_list, dtype=np.float32)
+        # Run stateless ONNX event encoder OUTSIDE self._lock so concurrent requests do not serialize.
+        u_http = zb_http = u_other = zb_other = None
+        if uniq_http_texts:
+            u_http, zb_http = self.engine.encode_texts(uniq_http_texts, max_tokens=96)
+        if uniq_other_texts:
+            u_other, zb_other = self.engine.encode_texts(uniq_other_texts, max_tokens=None)
 
+        u_all = np.empty((N, self.engine.embed_dim), dtype=np.float32)
+        zb_all = np.empty(N, dtype=np.float32)
+        for i, (is_http, uid) in enumerate(item_enc_ref):
+            if is_http:
+                assert u_http is not None and zb_http is not None
+                u_all[i] = u_http[uid]
+                zb_all[i] = zb_http[uid]
+            else:
+                assert u_other is not None and zb_other is not None
+                u_all[i] = u_other[uid]
+                zb_all[i] = zb_other[uid]
+        f_all = np.stack(f_list, axis=0)
+        dt_all = np.asarray(dt_list, dtype=np.float32)
+
+        with self._lock:
             base_dists = np.zeros(N, dtype=np.float32)
             by_tid: dict[str, list[int]] = {}
             for i, tc in enumerate(tenants):
                 by_tid.setdefault(tc.tenant_id, []).append(i)
             for tid, idxs in by_tid.items():
-                base_dists[idxs] = self._tenants[tid].centroids.distance(u_all[idxs])
+                if tid in self._tenants:
+                    base_dists[idxs] = self._tenants[tid].centroids.distance(u_all[idxs])
 
             ev_scores = np.zeros(N, dtype=np.float32)
             actor_ent_scores = np.zeros(N, dtype=np.float32)
@@ -954,7 +1203,8 @@ class AldersonSidecar:
                     ev_scores[idx] = ev_w[j]
                     actor_ent_scores[idx] = ent_w[j]
                     stage_logits_all[idx] = stg_w[j]
-                    tenants[idx].state_store.put_state(events[idx][1].entity_id, st_next[j], ts=events[idx][1].ts)
+                    if not (sql_prose_flags[idx] and not syntax_hits[idx]):
+                        tenants[idx].state_store.put_state(events[idx][1].entity_id, st_next[j], ts=events[idx][1].ts)
 
             if self.cfg.enable_target_correlation:
                 target_waves: list[list[int]] = []
@@ -979,7 +1229,8 @@ class AldersonSidecar:
                     )
                     for j, idx in enumerate(wave):
                         target_ent_scores[idx] = t_ent_w[j]
-                        tenants[idx].target_state_store.put_state(targets[idx], t_next[j], ts=events[idx][1].ts)
+                        if not (sql_prose_flags[idx] and not syntax_hits[idx]):
+                            tenants[idx].target_state_store.put_state(targets[idx], t_next[j], ts=events[idx][1].ts)
 
             elapsed_sec = time.perf_counter() - t0
             per_ev_ms = (elapsed_sec * 1000.0) / max(1, N)
@@ -1004,6 +1255,7 @@ class AldersonSidecar:
                     stage_logits_row=stage_logits_all[i],
                     baseline_dist=float(base_dists[i]),
                     latency_ms=per_ev_ms,
+                    sql_in_prose=sql_prose_flags[i],
                 )
                 decisions.append(dec)
                 self.tier_counts[dec.tier] = self.tier_counts.get(dec.tier, 0) + 1
@@ -1090,17 +1342,19 @@ class AldersonSidecar:
                 tensors[f"t{t_idx}.cb.filled"] = tc.centroids.filled.astype(np.uint8, copy=False)
                 tensors[f"t{t_idx}.cb.counts"] = tc.centroids.counts.astype(np.int64, copy=False)
 
+                a_key_set = set(a_keys)
+                g_key_set = set(g_keys)
                 tenants_meta.append(
                     {
                         "tenant_id": tid,
                         "actor_keys": a_keys,
                         "target_keys": g_keys,
-                        "actor_last_ts": tc.state_store._last_ts,
-                        "actor_last_esc": tc.state_store._last_esc,
-                        "actor_high_hits": tc.state_store._high_hits,
-                        "actor_last_ent_score": tc.state_store._last_ent_score,
-                        "actor_evidence": tc.state_store._evidence,
-                        "target_last_ts": tc.target_state_store._last_ts,
+                        "actor_last_ts": {k: v for k, v in tc.state_store._last_ts.items() if k in a_key_set},
+                        "actor_last_esc": {k: v for k, v in tc.state_store._last_esc.items() if k in a_key_set},
+                        "actor_high_hits": {k: v for k, v in tc.state_store._high_hits.items() if k in a_key_set},
+                        "actor_last_ent_score": {k: v for k, v in tc.state_store._last_ent_score.items() if k in a_key_set},
+                        "actor_evidence": {k: v for k, v in tc.state_store._evidence.items() if k in a_key_set},
+                        "target_last_ts": {k: v for k, v in tc.target_state_store._last_ts.items() if k in g_key_set},
                         "target_fanin": tc.target_fanin.export_state(),
                         "baseline_tracker": tc.baseline_tracker.export_state(),
                         "calibrator": tc.calibrator.export_state(),
@@ -1111,6 +1365,8 @@ class AldersonSidecar:
                             "strata": tc.shadow_strata,
                             "syntax": tc.shadow_syntax,
                         },
+                        "allowlist_entities": sorted(tc.entity_risk.al_entities),
+                        "allowlist_templates": sorted(tc.entity_risk.al_templates),
                         "risk_states": {
                             eid: [s.risk_score, s.last_ts, s.n_events, dict(s.seen_templates)]
                             for eid, s in tc.entity_risk._states.items()
@@ -1154,18 +1410,24 @@ class AldersonSidecar:
                     self._tenants[tid] = tc
 
                     a_arr = sf.get_tensor(f"t{t_idx}.actor_states")
+                    a_key_set: set[str] = set()
                     for i, k in enumerate(tm["actor_keys"]):
-                        tc.state_store.put_state(str(k), a_arr[i])
-                    tc.state_store._last_ts = {str(k): float(v) for k, v in tm.get("actor_last_ts", {}).items()}
-                    tc.state_store._last_esc = {str(k): float(v) for k, v in tm.get("actor_last_esc", {}).items()}
-                    tc.state_store._high_hits = {str(k): int(v) for k, v in tm.get("actor_high_hits", {}).items()}
-                    tc.state_store._last_ent_score = {str(k): float(v) for k, v in tm.get("actor_last_ent_score", {}).items()}
-                    tc.state_store._evidence = {str(k): list(v) for k, v in tm.get("actor_evidence", {}).items()}
+                        ks = str(k)
+                        a_key_set.add(ks)
+                        tc.state_store.put_state(ks, a_arr[i])
+                    tc.state_store._last_ts = {str(k): float(v) for k, v in tm.get("actor_last_ts", {}).items() if str(k) in a_key_set}
+                    tc.state_store._last_esc = {str(k): float(v) for k, v in tm.get("actor_last_esc", {}).items() if str(k) in a_key_set}
+                    tc.state_store._high_hits = {str(k): int(v) for k, v in tm.get("actor_high_hits", {}).items() if str(k) in a_key_set}
+                    tc.state_store._last_ent_score = {str(k): float(v) for k, v in tm.get("actor_last_ent_score", {}).items() if str(k) in a_key_set}
+                    tc.state_store._evidence = {str(k): list(v) for k, v in tm.get("actor_evidence", {}).items() if str(k) in a_key_set}
 
                     g_arr = sf.get_tensor(f"t{t_idx}.target_states")
+                    g_key_set: set[str] = set()
                     for i, k in enumerate(tm["target_keys"]):
-                        tc.target_state_store.put_state(str(k), g_arr[i])
-                    tc.target_state_store._last_ts = {str(k): float(v) for k, v in tm.get("target_last_ts", {}).items()}
+                        ks = str(k)
+                        g_key_set.add(ks)
+                        tc.target_state_store.put_state(ks, g_arr[i])
+                    tc.target_state_store._last_ts = {str(k): float(v) for k, v in tm.get("target_last_ts", {}).items() if str(k) in g_key_set}
                     tc.target_fanin.load_state(tm.get("target_fanin", {}))
                     tc.baseline_tracker.load_state(tm.get("baseline_tracker", {}))
 
@@ -1183,6 +1445,10 @@ class AldersonSidecar:
                     if tm.get("controller"):
                         tc.controller.load_state(tm["controller"])
 
+                    tc.entity_risk.al_entities = set(self.cfg.allowlisted_entities) | {
+                        str(x) for x in tm.get("allowlist_entities", [])
+                    }
+                    tc.entity_risk.al_templates = {str(x) for x in tm.get("allowlist_templates", [])}
                     tc.entity_risk._states.clear()
                     for eid, tup in tm.get("risk_states", {}).items():
                         rs, l_ts, n_ev, tmpls = tup
@@ -1269,10 +1535,75 @@ def _parse_event_dict(obj: dict[str, Any]) -> tuple[str, EventContextMeta]:
     return raw, meta
 
 
+_MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+_MAX_BATCH_EVENTS = 1024
+_ENVOY_SKIP_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-language",
+        "accept-encoding",
+        "accept-charset",
+        "connection",
+        "keep-alive",
+        "pragma",
+        "cache-control",
+        "upgrade-insecure-requests",
+        "dnt",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "sec-fetch-site",
+        "sec-fetch-user",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+    }
+)
+_SAFE_ID_HDR_RE = re.compile(r"^[A-Za-z0-9._:@/, -]{1,128}$")
+
+
+def _hdr_has_attack_metachar(val: str) -> bool:
+    vl = val.lower()
+    return (
+        any(ch in val for ch in ("'", '"', "`", "<", ">", "|", "\x00", "\r", "\n"))
+        or any(tok in vl for tok in ("${", "{{", "%{", "$(", "../", "..\\", "union ", "select ", "jndi:", "<script", "javascript:", "%2e%2e", "%00", "%0a", "%0d"))
+    )
+
+
+def _extract_xff_actor_py(xff: str, trust_forwarded: bool) -> str | None:
+    hops = [h.strip() for h in xff.split(",") if h.strip()]
+    if not hops:
+        return None
+    return hops[0] if trust_forwarded else hops[-1]
+
+
+def _build_envoy_raw_http_py(method: str, orig_path: str, headers: Any, body_str: str) -> str:
+    collected: list[tuple[str, str, str]] = []
+    for k, v in headers.items():
+        kt = str(k).strip()
+        kl = kt.lower()
+        vs = str(v).strip()
+        if not kl or not vs or kl.startswith(":") or kl.startswith("x-envoy-") or kl in {"x-original-method", "x-original-uri"}:
+            continue
+        if kl in {"x-tenant-id", "x-actor-id"} and ".." not in vs and _SAFE_ID_HDR_RE.fullmatch(vs):
+            continue
+        if kl in _ENVOY_SKIP_HEADERS and not _hdr_has_attack_metachar(vs):
+            continue
+        collected.append((kl, kt, vs))
+    collected.sort(key=lambda item: (item[0], item[2]))
+    out = f"{method} {orig_path} HTTP/1.1"
+    if collected:
+        out += "\n" + "\n".join(f"{k}: {v}" for _, k, v in collected)
+    if body_str:
+        out += "\n\n" + _head_tail_utf8_py(body_str, 131_072)
+    return out
+
+
 def create_http_server(
     sidecar: AldersonSidecar,
     host: str = "127.0.0.1",
     port: int = 8080,
+    *,
+    trust_forwarded_headers: bool = False,
 ) -> ThreadingHTTPServer:
     """Zero-PyTorch HTTP sidecar supporting /v1/score, /v1/score/batch, /v1/envoy/ext_authz, /v1/feedback, /metrics, /healthz."""
 
@@ -1304,22 +1635,47 @@ def create_http_server(
                 self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:
-            n_bytes = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(n_bytes) if n_bytes > 0 else b"{}"
+            cl_raw = self.headers.get("Content-Length", "0")
+            try:
+                n_bytes = int(cl_raw)
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length header"})
+                return
+            if n_bytes < 0:
+                self._send_json(400, {"error": "negative Content-Length header"})
+                return
+            if n_bytes > _MAX_HTTP_BODY_BYTES:
+                self._send_json(413, {"error": f"request body exceeds {_MAX_HTTP_BODY_BYTES} byte limit"})
+                return
+            raw_body = self.rfile.read(n_bytes) if n_bytes > 0 else b""
+
             if self.path.startswith("/v1/envoy/ext_authz"):
-                method = self.headers.get("X-Original-Method", "POST")
-                orig_path = self.headers.get("X-Original-Uri", self.path)
-                actor = self.headers.get("X-Forwarded-For", self.headers.get("X-Actor-Id", "envoy-client"))
-                tenant = self.headers.get("X-Tenant-Id", "default")
-                body_str = raw_body.decode("utf-8", errors="replace")[:1024]
-                http_line = f"{method} {orig_path} HTTP/1.1\n{body_str}"
-                dec = sidecar.score_event(http_line, EventContextMeta(entity_id=actor, tenant_id=tenant, ts=time.time(), surface="http_waf"))
-                code = 403 if dec.tier == "auto_block" else 200
-                self._send_json(code, dec.to_dict())
+                method = (self.headers.get("X-Original-Method") or "POST").strip() or "POST"
+                orig_path = (self.headers.get("X-Original-Uri") or self.path).strip() or "/"
+                xff = self.headers.get("X-Forwarded-For", "")
+                actor = _extract_xff_actor_py(xff, trust_forwarded_headers)
+                if not actor and trust_forwarded_headers:
+                    actor = (self.headers.get("X-Actor-Id") or "").strip() or None
+                actor = actor or "envoy-client"
+                tenant = (
+                    (self.headers.get("X-Tenant-Id") or "default").strip() or "default"
+                    if trust_forwarded_headers
+                    else "default"
+                )
+                body_str = raw_body.decode("utf-8", errors="replace")
+                http_raw = _build_envoy_raw_http_py(method, orig_path, self.headers, body_str)
+                dec = sidecar.score_event(
+                    http_raw,
+                    EventContextMeta(entity_id=actor, tenant_id=tenant, ts=time.time(), surface="http_waf"),
+                )
+                if dec.tier == "auto_block":
+                    self._send_json(403, {"tier": "auto_block", "blocked": True})
+                else:
+                    self._send_json(200, {"tier": dec.tier, "blocked": False})
                 return
 
             try:
-                obj = json.loads(raw_body.decode("utf-8"))
+                obj = json.loads((raw_body or b"{}").decode("utf-8"))
             except Exception as exc:
                 self._send_json(400, {"error": f"invalid_json: {exc}"})
                 return
@@ -1331,13 +1687,20 @@ def create_http_server(
                 self._send_json(200, out)
             elif self.path == "/v1/score/batch":
                 items = obj.get("events", [])
+                if not isinstance(items, list):
+                    self._send_json(400, {"error": "events must be a list"})
+                    return
+                if len(items) > _MAX_BATCH_EVENTS:
+                    self._send_json(400, {"error": f"batch exceeds maximum of {_MAX_BATCH_EVENTS} events"})
+                    return
                 parsed = [_parse_event_dict(x) for x in items]
                 decs = sidecar.score_batch(parsed)
                 fmt = obj.get("format")
                 self._send_json(200, {"decisions": [d.to_ocsf_finding() if fmt == "ocsf" else d.to_dict() for d in decs]})
             elif self.path == "/v1/feedback":
+                stratum_key = str(obj.get("stratum") or obj.get("surface") or "default")
                 res = sidecar.record_feedback(
-                    str(obj.get("stratum", "default")),
+                    stratum_key,
                     is_false_positive=bool(obj.get("is_false_positive", True)),
                     tenant_id=str(obj.get("tenant_id", "default")),
                     entity_id=str(obj["entity_id"]) if obj.get("entity_id") else None,
@@ -1371,6 +1734,11 @@ def main() -> None:
     parser.add_argument("--webhook-tiers", default="auto_block,incident_page")
     parser.add_argument("--webhook-cooldown-sec", type=float, default=0.0)
     parser.add_argument("--jsonl-output", default=None, help="Append JSONL alerts to a file path, stdout, or stderr")
+    parser.add_argument(
+        "--trust-forwarded-headers",
+        action="store_true",
+        help="Trust leftmost X-Forwarded-For hop and X-Tenant-Id / X-Actor-Id from upstream proxy",
+    )
     args = parser.parse_args()
 
     cli_tiers = tuple(t.strip() for t in args.webhook_tiers.split(",") if t.strip())
@@ -1408,12 +1776,32 @@ def main() -> None:
             hooks_config_path=args.hooks_config,
         )
     )
-    srv = create_http_server(sc, host=args.host, port=args.port)
+    srv = create_http_server(
+        sc,
+        host=args.host,
+        port=args.port,
+        trust_forwarded_headers=args.trust_forwarded_headers,
+    )
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle_sig)
+        except ValueError:
+            pass
+
     print(
         f"Alderson ONNX Sidecar ({args.precision}, hooks={sc.hooks.summary_counts()['configured']}) "
         f"listening on http://{args.host}:{args.port}"
     )
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        sc.flush_hooks(timeout=5.0)
+        sc.close()
 
 
 if __name__ == "__main__":
