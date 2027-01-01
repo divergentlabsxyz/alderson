@@ -33,7 +33,9 @@ pub const CONTEXT_FEATURE_DIM: usize = 40;
 pub const NUM_STAGES: usize = 8;
 const MAX_TENANTS: usize = 1_024;
 const MAX_TARGETS_PER_TENANT: usize = 50_000;
-const MAX_TRANSITIONS_PER_TENANT: usize = 100_000;
+const NONE_IDX: usize = usize::MAX;
+const RARITY_SKETCH_DEPTH: usize = 4;
+const RARITY_SKETCH_WIDTH: usize = 8192; // 4 * 8192 * 4B = 128 KB fixed per tenant
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -293,7 +295,9 @@ struct CompiledDetectors {
     egress_re: Regex,
     denied_re: Regex,
     auto_role_re: Regex,
+    readonly_meta_re: Regex,
     op_re: Regex,
+    bin_re: Regex,
     mcp_re: Regex,
     path_re: Regex,
     pod_re: Regex,
@@ -376,18 +380,44 @@ impl CompiledDetectors {
             ssn_re: Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap(),
             sql_guard: SqlGuard::new(),
             waf_lexers: WafLexers::new(),
-            priv_re: Regex::new(r"(?i)(?:secretsmanager:|kms:(?:Decrypt|ScheduleKeyDeletion|DisableKey)|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole|Consent)|cloudtrail:(?:DeleteTrail|StopLogging|UpdateTrail|PutEventSelectors)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount|UpdateDetector)|config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder)|keyvault|SecretGet|SecretList|AddServicePrincipalCredentials|exec_shell|chmod\s+\+x|sudo\b|/etc/shadow|lsass|mimikatz|export_db|dump_secrets|grant_role|modify_policy)").unwrap(),
+            priv_re: Regex::new(r"(?i)(?:secretsmanager:|kms:(?:Decrypt|ScheduleKeyDeletion|DisableKey)|sts:AssumeRole|iam:(?:Create|Attach|Put|Add|Update|PassRole|Consent)|cloudtrail:(?:DeleteTrail|StopLogging|UpdateTrail|PutEventSelectors)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount|UpdateDetector)|config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder)|keyvault|SecretGet|SecretList|AddServicePrincipalCredentials|exec_shell|chmod\s+\+x|sudo\b|/etc/shadow|/root/\.ssh|lsass|mimikatz|export_db|dump_secrets|grant_role|modify_policy|\bnc\s+-e\b|os\.system\()").unwrap(),
             cloud_tamper_re: Regex::new(r"(?i)\bop=(?:cloudtrail:(?:DeleteTrail|StopLogging)|guardduty:(?:DeleteDetector|DisassociateFromMasterAccount)|config:(?:StopConfigurationRecorder|DeleteConfigurationRecorder))\b").unwrap(),
             egress_re: Regex::new(r"(?i)(?:webhook|pastebin|oast\.|interact\.sh|ngrok|burpcollaborator|discord\.com/api/webhooks|transfer\.sh|curl\s+.*https?://|wget\s+.*https?://|http_post|send_email|upload_external|exfil|169\.254\.169\.254|metadata\.google\.internal)").unwrap(),
             denied_re: Regex::new(r"(?i)(?:err=(?:AccessDenied|Unauthorized|Forbidden|Client\.UnauthorizedOperation|InvalidClientTokenId)|status=Failure|code=403|code=401)").unwrap(),
-            auto_role_re: Regex::new(r"(?i)(?:ir_automation|responder|backup_verified|datadog|prometheus|healthcheck)").unwrap(),
+            auto_role_re: Regex::new(r"(?i)(?:\bservice\b|\bci\b|\bdaemon\b|ir_automation|responder|backup|datadog|prometheus|healthcheck)").unwrap(),
+            readonly_meta_re: Regex::new(r"(?i)op=(?:sts:GetCallerIdentity|iam:ListRoles|iam:GetRole|s3:(?:ListBuckets|ListObjects|GetObject|HeadObject|PutObject)|ec2:(?:DescribeInstances|DescribeSnapshots)|rds:DescribeDBInstances|logs:GetLogEvents|cloudwatch:(?:GetMetricData|PutMetricData)|kms:ListKeys|keyvault:SecretList|vault:list|healthcheck)").unwrap(),
             op_re: Regex::new(r"\bop=([^\s|]+)").unwrap(),
+            bin_re: Regex::new(r"\b(?:bin|cmd)=([^\s|]+)").unwrap(),
             mcp_re: Regex::new(r"\bop=mcp:([^:\s|]+)").unwrap(),
             path_re: Regex::new(r"\bpath=([^\s|?]+)").unwrap(),
             pod_re: Regex::new(r"\bpod=([^\s|]+)").unwrap(),
             host_re: Regex::new(r"\bhost=([^\s|]+)").unwrap(),
             res_re: Regex::new(r"\b(?:target|res|resource|vault|role)=([^\s|]+)").unwrap(),
         }
+    }
+
+    fn extract_op_key(&self, canon: &str, surface: &str) -> String {
+        if let Some(c) = self.op_re.captures(canon) {
+            let op = truncate_utf8(&c[1], 64);
+            if (op == "execve" || op == "process_exec" || op == "openat" || op == "read" || op == "write")
+                && surface == "host_ebpf"
+            {
+                if let Some(bc) = self.bin_re.captures(canon) {
+                    return format!("ebpf:{}:{}", op, truncate_utf8(&bc[1], 48));
+                }
+                if let Some(pc) = self.path_re.captures(canon) {
+                    return format!("ebpf:{}:{}", op, truncate_utf8(&pc[1], 48));
+                }
+            }
+            return op.to_string();
+        }
+        if surface == "http_waf" {
+            if let Some(c) = self.path_re.captures(canon) {
+                return format!("http:{}", truncate_utf8(&c[1], 48));
+            }
+            return "http:/".to_string();
+        }
+        String::new()
     }
 
     fn is_syntax_safe_secret(&self, val: &str) -> bool {
@@ -653,32 +683,89 @@ impl CompiledDetectors {
     }
 }
 
+pub fn hash_state_leaf(
+    epoch: u64,
+    entity_id: &str,
+    prev_digest: &[u8; 32],
+    state_fp16: &[f16],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0x00]);
+    h.update(epoch.to_le_bytes());
+    h.update((entity_id.len() as u64).to_le_bytes());
+    h.update(entity_id.as_bytes());
+    h.update(prev_digest);
+    for v in state_fp16 {
+        h.update(v.to_bits().to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+pub fn hash_merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0x01]);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+pub fn hash_epoch_seal(prev_seal: &[u8; 32], root: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0x02]);
+    h.update(prev_seal);
+    h.update(root);
+    h.finalize().into()
+}
+
+pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i < level.len() {
+            let left = &level[i];
+            let right = if i + 1 < level.len() { &level[i + 1] } else { left };
+            next.push(hash_merkle_node(left, right));
+            i += 2;
+        }
+        level = next;
+    }
+    level[0]
+}
+
 struct EntitySlot {
     state_fp16: Vec<f16>,
     first_ts: f64,
     last_ts: f64,
-    last_access: u64,
     last_was_err: bool,
     last_op: String,
     ewma_rate_1m: f32,
     high_hits: u32,
     last_ent_score: f32,
+    last_esc: f32,
+    epoch: u64,
+    digest: [u8; 32],
     win_events: VecDeque<(f64, String, String, bool, bool)>,
     evidence: Vec<EvidenceItem>,
 }
 
 impl EntitySlot {
-    fn new(state_elems: usize, ts: f64, access_seq: u64) -> Self {
+    fn new(state_elems: usize, ts: f64) -> Self {
         Self {
             state_fp16: vec![f16::ZERO; state_elems],
             first_ts: ts,
             last_ts: ts,
-            last_access: access_seq,
             last_was_err: false,
             last_op: String::new(),
             ewma_rate_1m: 0.0,
             high_hits: 0,
             last_ent_score: -3.0,
+            last_esc: 0.0,
+            epoch: 0,
+            digest: [0u8; 32],
             win_events: VecDeque::with_capacity(64),
             evidence: Vec::with_capacity(5),
         }
@@ -688,39 +775,311 @@ impl EntitySlot {
         self.state_fp16.iter().map(|v| v.to_f32()).collect()
     }
 
-    fn set_state_f32(&mut self, data: &[f32]) {
+    fn set_state_f32(&mut self, entity_id: &str, data: &[f32]) {
         for (dst, &src) in self.state_fp16.iter_mut().zip(data.iter()) {
             *dst = f16::from_f32(src);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.digest = hash_state_leaf(self.epoch, entity_id, &self.digest, &self.state_fp16);
+    }
+}
+
+struct LruNode<V> {
+    key: String,
+    val: V,
+    pinned: bool,
+    prev: usize,
+    next: usize,
+}
+
+struct StaleNode<V> {
+    key: String,
+    val: V,
+    pinned: bool,
+}
+
+/// O(1) bounded true-LRU store backed by an intrusive index-linked list,
+/// paired with a bounded `z`-axis risk-pinned stale ring (`stale.len() <= cap`).
+struct BoundedLru<V> {
+    cap: usize,
+    head: usize,
+    tail: usize,
+    index: HashMap<String, usize>,
+    nodes: Vec<LruNode<V>>,
+    stale: Vec<StaleNode<V>>,
+    stale_index: HashMap<String, usize>,
+    stale_cursor: usize,
+    pub evictions: u64,
+    pub z_recoveries: u64,
+}
+
+impl<V> BoundedLru<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            head: NONE_IDX,
+            tail: NONE_IDX,
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            stale: Vec::new(),
+            stale_index: HashMap::new(),
+            stale_cursor: 0,
+            evictions: 0,
+            z_recoveries: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn stale_len(&self) -> usize {
+        self.stale.len()
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        let &idx = self.index.get(key)?;
+        Some(&self.nodes[idx].val)
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if prev != NONE_IDX {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE_IDX {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = NONE_IDX;
+        self.nodes[idx].next = NONE_IDX;
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        self.nodes[idx].prev = NONE_IDX;
+        self.nodes[idx].next = self.head;
+        if self.head != NONE_IDX {
+            self.nodes[self.head].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head != idx {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+    }
+
+    fn push_stale(&mut self, key: String, val: V, pinned: bool, cap: usize) {
+        if let Some(&si) = self.stale_index.get(&key) {
+            let keep_pin = self.stale[si].pinned || pinned;
+            self.stale[si] = StaleNode { key, val, pinned: keep_pin };
+            return;
+        }
+        if self.stale.len() < cap {
+            let pos = self.stale.len();
+            self.stale_index.insert(key.clone(), pos);
+            self.stale.push(StaleNode { key, val, pinned });
+            return;
+        }
+        let probe_limit = cap.min(16);
+        let mut chosen = NONE_IDX;
+        for step in 0..probe_limit {
+            let cand = (self.stale_cursor + step) % cap;
+            if !self.stale[cand].pinned {
+                chosen = cand;
+                self.stale_cursor = cand + 1;
+                break;
+            }
+        }
+        if chosen == NONE_IDX {
+            if !pinned {
+                return;
+            }
+            chosen = self.stale_cursor % cap;
+            self.stale_cursor += 1;
+        }
+        self.stale_index.remove(&self.stale[chosen].key);
+        self.stale_index.insert(key.clone(), chosen);
+        self.stale[chosen] = StaleNode { key, val, pinned };
+    }
+
+    fn take_stale(&mut self, key: &str) -> Option<(V, bool)> {
+        let si = self.stale_index.remove(key)?;
+        let removed = self.stale.swap_remove(si);
+        if si < self.stale.len() {
+            let moved_key = self.stale[si].key.clone();
+            self.stale_index.insert(moved_key, si);
+        }
+        Some((removed.val, removed.pinned))
+    }
+
+    fn set_pinned(&mut self, key: &str, pinned: bool) {
+        if let Some(&idx) = self.index.get(key) {
+            self.nodes[idx].pinned |= pinned;
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        Some(&mut self.nodes[idx].val)
+    }
+
+    fn get_or_restore_with_cap<F: FnOnce() -> V>(
+        &mut self,
+        key: String,
+        max_cap: usize,
+        make: F,
+    ) -> (&mut V, bool) {
+        let cap = max_cap.max(1);
+        self.cap = cap;
+        if let Some(&idx) = self.index.get(&key) {
+            self.move_to_front(idx);
+            return (&mut self.nodes[idx].val, false);
+        }
+        let (val, pinned, restored_z) = if let Some((st_val, st_pin)) = self.take_stale(&key) {
+            self.z_recoveries += 1;
+            (st_val, st_pin, true)
+        } else {
+            (make(), false, false)
+        };
+        let idx = if self.nodes.len() >= cap {
+            let victim = self.tail;
+            self.unlink(victim);
+            let old_key = std::mem::replace(&mut self.nodes[victim].key, key.clone());
+            self.index.remove(&old_key);
+            let old_val = std::mem::replace(&mut self.nodes[victim].val, val);
+            let old_pin = std::mem::replace(&mut self.nodes[victim].pinned, pinned);
+            self.push_stale(old_key, old_val, old_pin, cap);
+            self.evictions += 1;
+            victim
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(LruNode {
+                key: key.clone(),
+                val,
+                pinned,
+                prev: NONE_IDX,
+                next: NONE_IDX,
+            });
+            idx
+        };
+        self.index.insert(key, idx);
+        self.push_front(idx);
+        (&mut self.nodes[idx].val, restored_z)
+    }
+
+    fn insert(&mut self, key: String, val: V) {
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].val = val;
+            self.move_to_front(idx);
+            return;
+        }
+        let cap = self.cap;
+        let _ = self.get_or_restore_with_cap(key, cap, || val);
+    }
+}
+
+/// Fixed-memory Count-Min Sketch (128 KB) with `x`-axis (`x=2` exact bigram -> `x=1` service prefix)
+/// IDF-gated backoff and `x=1` global operation familiarity (`f[18]`).
+struct RaritySketch {
+    width: usize,
+    counters: Vec<u32>,
+}
+
+impl RaritySketch {
+    fn new(width: usize) -> Self {
+        Self {
+            width: width.max(1),
+            counters: vec![0u32; RARITY_SKETCH_DEPTH * width.max(1)],
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.counters.len() * std::mem::size_of::<u32>()
+    }
+
+    fn service_prefix(op: &str) -> &str {
+        op.split(':').next().unwrap_or(op)
+    }
+
+    fn bump_domain(&mut self, domain: u8, a: &str, b: &str) -> u32 {
+        let mut hasher = Sha256::new();
+        hasher.update([domain]);
+        hasher.update((a.len() as u64).to_le_bytes());
+        hasher.update(a.as_bytes());
+        hasher.update([0x1f]);
+        hasher.update(b.as_bytes());
+        let digest = hasher.finalize();
+
+        let mut min_prior = u32::MAX;
+        for row in 0..RARITY_SKETCH_DEPTH {
+            let off = row * 8;
+            let h = u64::from_le_bytes(digest[off..off + 8].try_into().unwrap());
+            let pos = row * self.width + (h as usize % self.width);
+            let cur = self.counters[pos];
+            if cur < min_prior {
+                min_prior = cur;
+            }
+            self.counters[pos] = cur.saturating_add(1);
+        }
+        min_prior
+    }
+
+    fn observe_op_x1(&mut self, op: &str) -> f32 {
+        let prior = self.bump_domain(0x10, op, "");
+        ((1.0 + prior as f32).ln() / 10.0).min(1.0)
+    }
+
+    fn observe(&mut self, prev_op: &str, cur_op: &str) -> f32 {
+        let prior_x2 = self.bump_domain(0x12, prev_op, cur_op);
+        let p_svc = Self::service_prefix(prev_op);
+        let c_svc = Self::service_prefix(cur_op);
+        let prior_x1 = self.bump_domain(0x11, p_svc, c_svc);
+
+        let r_x2 = 1.0 / (1.0 + prior_x2 as f32).sqrt();
+        let r_x1 = 1.0 / (1.0 + prior_x1 as f32).sqrt();
+        if p_svc == c_svc {
+            0.55 * r_x2 + 0.45 * r_x1
+        } else {
+            0.80 * r_x2 + 0.20 * r_x1
         }
     }
 }
 
+struct TargetSlot {
+    state_fp16: Vec<f16>,
+    last_ts: f64,
+}
+
 struct TenantStore {
-    actors: HashMap<String, EntitySlot>,
-    actor_order: VecDeque<(String, u64)>,
-    access_seq: u64,
-    targets: HashMap<String, Vec<f16>>,
-    target_ts: HashMap<String, f64>,
-    target_order: VecDeque<String>,
-    op_transitions: HashMap<String, u32>,
-    transition_order: VecDeque<String>,
+    actors: BoundedLru<EntitySlot>,
+    targets: BoundedLru<TargetSlot>,
+    op_transitions: RaritySketch,
     threshold_offsets: HashMap<String, f32>,
     allowlist_entities: HashSet<String>,
+    epoch_counter: u64,
+    last_epoch_seal: [u8; 32],
 }
 
 impl TenantStore {
     fn new() -> Self {
         Self {
-            actors: HashMap::new(),
-            actor_order: VecDeque::new(),
-            access_seq: 0,
-            targets: HashMap::new(),
-            target_ts: HashMap::new(),
-            target_order: VecDeque::new(),
-            op_transitions: HashMap::new(),
-            transition_order: VecDeque::new(),
+            actors: BoundedLru::new(100_000),
+            targets: BoundedLru::new(MAX_TARGETS_PER_TENANT),
+            op_transitions: RaritySketch::new(RARITY_SKETCH_WIDTH),
             threshold_offsets: HashMap::new(),
             allowlist_entities: HashSet::new(),
+            epoch_counter: 0,
+            last_epoch_seal: [0u8; 32],
         }
     }
 
@@ -731,100 +1090,56 @@ impl TenantStore {
         now_ts: f64,
         max_entities: usize,
     ) -> &mut EntitySlot {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
-        if let Some(slot) = self.actors.get_mut(entity_id) {
-            slot.last_access = seq;
-            self.actor_order.push_back((entity_id.to_string(), seq));
-            if self.actor_order.len() > max_entities.saturating_mul(4).max(1024) {
-                self.compact_actor_order();
-            }
-            return self.actors.get_mut(entity_id).expect("actor present");
-        }
-        while self.actors.len() >= max_entities {
-            if let Some((old_k, old_seq)) = self.actor_order.pop_front() {
-                let should_evict = self
-                    .actors
-                    .get(&old_k)
-                    .map(|s| s.last_access == old_seq)
-                    .unwrap_or(false);
-                if should_evict {
-                    self.actors.remove(&old_k);
-                    break;
-                }
-            } else {
-                if let Some(any_k) = self.actors.keys().next().cloned() {
-                    self.actors.remove(&any_k);
-                }
-                break;
-            }
-        }
-        self.actor_order.push_back((entity_id.to_string(), seq));
         self.actors
-            .insert(entity_id.to_string(), EntitySlot::new(state_elems, now_ts, seq));
-        self.actors.get_mut(entity_id).expect("actor just inserted")
+            .get_or_restore_with_cap(entity_id.to_string(), max_entities, || {
+                EntitySlot::new(state_elems, now_ts)
+            })
+            .0
     }
 
-    fn compact_actor_order(&mut self) {
-        let mut live: Vec<(String, u64)> = self
-            .actors
-            .iter()
-            .map(|(k, s)| (k.clone(), s.last_access))
-            .collect();
-        live.sort_by_key(|(_, seq)| *seq);
-        self.actor_order = live.into_iter().collect();
-    }
-
-    fn record_target_ts(&mut self, target_id: &str, now_ts: f64) -> f32 {
-        let t_dt = match self.target_ts.get(target_id) {
-            Some(&prev_t) => (now_ts - prev_t).max(0.0) as f32,
-            None => 0.0,
-        };
-        if !self.target_ts.contains_key(target_id) {
-            while self.target_ts.len() >= MAX_TARGETS_PER_TENANT {
-                if let Some(old_t) = self.target_order.pop_front() {
-                    self.target_ts.remove(&old_t);
-                    self.targets.remove(&old_t);
-                } else {
-                    break;
-                }
-            }
-            self.target_order.push_back(target_id.to_string());
+    fn read_and_touch_target(&mut self, target_id: &str, state_elems: usize, now_ts: f64) -> (Vec<f32>, f32) {
+        if let Some(tslot) = self.targets.get_mut(target_id) {
+            let dt = (now_ts - tslot.last_ts).max(0.0) as f32;
+            tslot.last_ts = now_ts;
+            let st = if tslot.state_fp16.is_empty() {
+                vec![0.0f32; state_elems]
+            } else {
+                tslot.state_fp16.iter().map(|x| x.to_f32()).collect()
+            };
+            (st, dt)
+        } else {
+            self.targets.insert(
+                target_id.to_string(),
+                TargetSlot {
+                    state_fp16: Vec::new(),
+                    last_ts: now_ts,
+                },
+            );
+            (vec![0.0f32; state_elems], 0.0)
         }
-        self.target_ts.insert(target_id.to_string(), now_ts);
-        t_dt
     }
 
-    fn set_target_state(&mut self, target_id: &str, state_fp16: Vec<f16>) {
-        if !self.targets.contains_key(target_id) && !self.target_ts.contains_key(target_id) {
-            while self.targets.len() >= MAX_TARGETS_PER_TENANT {
-                if let Some(old_t) = self.target_order.pop_front() {
-                    self.target_ts.remove(&old_t);
-                    self.targets.remove(&old_t);
-                } else {
-                    break;
-                }
-            }
-            self.target_order.push_back(target_id.to_string());
+    fn set_target_state(&mut self, target_id: &str, now_ts: f64, state_fp16: Vec<f16>) {
+        if let Some(tslot) = self.targets.get_mut(target_id) {
+            tslot.state_fp16 = state_fp16;
+            tslot.last_ts = now_ts;
+        } else {
+            self.targets.insert(
+                target_id.to_string(),
+                TargetSlot {
+                    state_fp16,
+                    last_ts: now_ts,
+                },
+            );
         }
-        self.targets.insert(target_id.to_string(), state_fp16);
     }
 
-    fn record_transition(&mut self, bg: String) -> f32 {
-        let cnt = *self.op_transitions.get(&bg).unwrap_or(&0);
-        let rarity = 1.0 / (1.0 + cnt as f32).sqrt();
-        if cnt == 0 {
-            while self.op_transitions.len() >= MAX_TRANSITIONS_PER_TENANT {
-                if let Some(old_bg) = self.transition_order.pop_front() {
-                    self.op_transitions.remove(&old_bg);
-                } else {
-                    break;
-                }
-            }
-            self.transition_order.push_back(bg.clone());
-        }
-        self.op_transitions.insert(bg, cnt.saturating_add(1));
-        rarity
+    fn seal_epoch(&mut self) -> [u8; 32] {
+        let leaves: Vec<[u8; 32]> = self.actors.nodes.iter().map(|n| n.val.digest).collect();
+        let root = merkle_root(&leaves);
+        self.epoch_counter = self.epoch_counter.wrapping_add(1);
+        self.last_epoch_seal = hash_epoch_seal(&self.last_epoch_seal, &root);
+        self.last_epoch_seal
     }
 }
 
@@ -872,9 +1187,14 @@ struct PreparedContext {
     target_dt: f32,
     prior_hi: u32,
     prev_ent_s: f32,
+    prev_esc: f32,
     is_al: bool,
     thr_off: f32,
     err_1m: usize,
+    is_clean_auto: bool,
+    is_readonly_auto: bool,
+    chain_boost: f32,
+    pin_pre: bool,
 }
 
 struct OrtWorker {
@@ -1315,7 +1635,9 @@ impl AldersonSidecar {
                     syntax_evidence: syntax_evidence.clone(),
                 });
                 slot.evidence.truncate(5);
-                (false, slot.evidence.iter().take(3).cloned().collect())
+                let out_ev = slot.evidence.iter().take(3).cloned().collect();
+                tenant.actors.set_pinned(&req.entity_id, true);
+                (false, out_ev)
             }
         };
         let tier = if is_al { "allowlisted" } else { "auto_block" }.to_string();
@@ -1364,13 +1686,22 @@ impl AldersonSidecar {
         let is_al = tenant.allowlist_entities.contains(&req.entity_id);
         let thr_off = *tenant.threshold_offsets.get(surface).unwrap_or(&0.0);
 
+        let cur_op = self.detectors.extract_op_key(canon, surface);
+        let f18_global_op = if !cur_op.is_empty() {
+            tenant.op_transitions.observe_op_x1(&cur_op)
+        } else {
+            0.0
+        };
+
         let slot = tenant.touch_actor(&req.entity_id, state_elems, now_ts, self.max_entities);
         let dt = (now_ts - slot.last_ts).max(0.0) as f32;
         let prev_err = slot.last_was_err;
+        let prev_esc = slot.last_esc;
         slot.last_ts = now_ts;
 
         let mut f = [0.0f32; CONTEXT_FEATURE_DIM];
         f[..8].copy_from_slice(syntax_flags);
+        let has_syntax_flag = syntax_flags.iter().any(|&v| v > 0.0);
 
         let is_denied = self.detectors.denied_re.is_match(canon)
             || matches!(req.http_status, Some(401) | Some(403));
@@ -1379,12 +1710,37 @@ impl AldersonSidecar {
         let is_2xx = matches!(req.http_status, Some(200..=299))
             || (canon.contains("status=Success") && !is_denied);
         let is_priv = self.detectors.priv_re.is_match(canon);
+        let is_egress = self.detectors.egress_re.is_match(canon);
+
+        let cutoff_15m = now_ts - 900.0;
+        let cutoff_1m = now_ts - 60.0;
+        while let Some(front) = slot.win_events.front() {
+            if front.0 < cutoff_15m {
+                slot.win_events.pop_front();
+            } else {
+                break;
+            }
+        }
+        let e_op_cnt = if !cur_op.is_empty() {
+            slot.win_events.iter().filter(|x| x.1 == cur_op).count()
+        } else {
+            slot.win_events.len()
+        };
+        let prior_err_15m = slot.win_events.iter().filter(|x| x.3).count();
+        let prior_err_ops: HashSet<&str> = slot
+            .win_events
+            .iter()
+            .filter(|x| x.3 && !x.1.is_empty())
+            .map(|x| x.1.as_str())
+            .collect();
+        let rec2priv = prior_err_15m >= 2 && prior_err_ops.len() >= 2 && is_priv && is_2xx;
+
         f[8] = if is_2xx { 1.0 } else { 0.0 };
         f[9] = if is_4xx { 1.0 } else { 0.0 };
         f[10] = if is_5xx { 1.0 } else { 0.0 };
         f[11] = if is_denied { 1.0 } else { 0.0 };
         f[12] = if is_priv { 1.0 } else { 0.0 };
-        f[13] = if prev_err && is_2xx { 1.0 } else { 0.0 };
+        f[13] = if (prev_err || rec2priv) && is_2xx { 1.0 } else { 0.0 };
         slot.last_was_err = is_4xx || is_5xx || is_denied;
 
         let surf_idx = match surface {
@@ -1397,48 +1753,26 @@ impl AldersonSidecar {
         f[surf_idx] = 1.0;
 
         let age_days = ((now_ts - slot.first_ts).max(0.0) / 86400.0) as f32;
-        f[18] = 0.0;
-        f[19] = 1.0 / (1.0 + 0.5 * (slot.win_events.len() as f32));
+        f[18] = f18_global_op;
+        f[19] = 1.0 / (1.0 + 0.5 * (e_op_cnt as f32));
         f[20] = ((1.0 + age_days).ln() / 5.5).min(1.0);
-        f[21] = if self.detectors.auto_role_re.is_match(&req.entity_role)
-            || req.route_expected_prose
-            || sql_in_prose
-        {
-            1.0
-        } else {
-            0.0
-        };
+
+        let role_is_auto =
+            self.detectors.auto_role_re.is_match(&req.entity_role) || req.route_expected_prose;
+        let is_clean_auto = role_is_auto
+            && !(has_syntax_flag || is_priv || is_egress || is_denied || prior_err_15m > 0);
+        let is_readonly_auto = is_clean_auto
+            && is_2xx
+            && self.detectors.readonly_meta_re.is_match(canon);
+        f[21] = if is_clean_auto || sql_in_prose { 1.0 } else { 0.0 };
         f[22] = req.asset_criticality.clamp(0.0, 1.0);
 
         f[23] = ((1.0 + dt).ln() / 8.0).min(1.0);
         f[24] = if dt > 0.0 && dt < 2.0 { 1.0 } else { 0.0 };
         f[25] = if (10.0..=60.0).contains(&dt) { 1.0 } else { 0.0 };
         f[26] = if dt > 300.0 { 1.0 } else { 0.0 };
-        f[27] = if self.detectors.egress_re.is_match(canon) { 1.0 } else { 0.0 };
+        f[27] = if is_egress { 1.0 } else { 0.0 };
 
-        let cur_op = self
-            .detectors
-            .op_re
-            .captures(canon)
-            .map(|c| c[1].to_string())
-            .unwrap_or_default();
-        let cutoff_15m = now_ts - 900.0;
-        let cutoff_1m = now_ts - 60.0;
-        while let Some(front) = slot.win_events.front() {
-            if front.0 < cutoff_15m {
-                slot.win_events.pop_front();
-            } else {
-                break;
-            }
-        }
-        let prior_err_15m = slot.win_events.iter().filter(|x| x.3).count();
-        let prior_err_ops: HashSet<&str> = slot
-            .win_events
-            .iter()
-            .filter(|x| x.3 && !x.1.is_empty())
-            .map(|x| x.1.as_str())
-            .collect();
-        let rec2priv = prior_err_15m >= 2 && prior_err_ops.len() >= 2 && is_priv && is_2xx;
         if slot.win_events.len() == 64 {
             slot.win_events.pop_front();
         }
@@ -1490,7 +1824,7 @@ impl AldersonSidecar {
         let mut a_st = slot.state_f32();
 
         let trans_rarity = if !prev_op_owned.is_empty() && !cur_op.is_empty() && prev_op_owned != cur_op {
-            tenant.record_transition(format!("{}->{}", prev_op_owned, cur_op))
+            tenant.op_transitions.observe(&prev_op_owned, &cur_op)
         } else {
             0.0
         };
@@ -1505,11 +1839,21 @@ impl AldersonSidecar {
         f[35] = trans_rarity;
         f[36] = ((1.0 + priv_15m).ln() / 3.2).min(1.0);
 
-        let t_st: Vec<f32> = match tenant.targets.get(target_id) {
-            Some(v) => v.iter().map(|x| x.to_f32()).collect(),
-            None => vec![0.0f32; state_elems],
-        };
-        let t_dt = tenant.record_target_ts(target_id, now_ts);
+        let mut chain_boost = 0.0f32;
+        if !is_al && !is_clean_auto && !sql_in_prose {
+            if rec2priv {
+                chain_boost += 1.25;
+            }
+            if (is_priv || is_egress) && trans_rarity >= 0.70 && priv_15m >= 2.0 {
+                chain_boost += 0.65 * f[36] + 0.35 * trans_rarity;
+            }
+            if is_denied && err_15m >= 2.0 && uniq_ops_len >= 2 {
+                chain_boost += 0.45 * f[33];
+            }
+        }
+        let pin_pre = has_syntax_flag || is_denied || is_priv || is_egress || prior_hi > 0;
+
+        let (t_st, t_dt) = tenant.read_and_touch_target(target_id, state_elems, now_ts);
 
         if target_id.starts_with("pod:") || target_id.starts_with("host:") || target_id.starts_with("res:") {
             let hs = self.manifest.head_state_dim;
@@ -1531,9 +1875,14 @@ impl AldersonSidecar {
             target_dt: t_dt,
             prior_hi,
             prev_ent_s,
+            prev_esc,
             is_al,
             thr_off,
             err_1m,
+            is_clean_auto,
+            is_readonly_auto,
+            chain_boost,
+            pin_pre,
         }
     }
 
@@ -1687,16 +2036,38 @@ impl AldersonSidecar {
         let zb2 = vec![base_score, base_score];
 
         let (ev_s, ent_s, stg_s, st_next) = self.step_state_raw(2, u2, f2, dt2, st2, zb2)?;
-        let event_score = ev_s[0];
+        let raw_event_score = ev_s[0];
         let actor_ent_score = ent_s[0];
         let target_ent_score = ent_s[1];
 
         let is_specific_asset =
             target_id.starts_with("pod:") || target_id.starts_with("host:") || target_id.starts_with("res:");
-        let eff_ent_score = if is_specific_asset && (syntax_hit || event_score >= 0.0) {
+        let raw_eff_ent = if is_specific_asset && (syntax_hit || raw_event_score >= 0.0) {
             actor_ent_score.max(target_ent_score)
         } else {
             actor_ent_score
+        };
+
+        let esc_t = (raw_eff_ent - raw_event_score).max(0.0);
+        let dec_esc = if ctx.dt_sec > 0.0 {
+            ctx.prev_esc * (-(std::f32::consts::LN_2 / 10.0) * ctx.dt_sec.min(600.0)).exp()
+        } else {
+            0.0
+        };
+        let delta_esc = (esc_t - dec_esc).max(0.0);
+        let event_score = if ctx.is_readonly_auto {
+            raw_event_score.min(-2.5)
+        } else if ctx.is_clean_auto {
+            raw_event_score.min(raw_eff_ent)
+        } else {
+            raw_event_score + 0.5 * ctx.chain_boost
+        };
+        let eff_ent_score = if ctx.is_readonly_auto {
+            raw_eff_ent.min(-2.5)
+        } else if ctx.is_clean_auto {
+            (raw_event_score + delta_esc).min(raw_eff_ent)
+        } else {
+            raw_eff_ent + ctx.chain_boost
         };
 
         let mut active_stages: Vec<(String, f32)> = (0..NUM_STAGES)
@@ -1735,7 +2106,7 @@ impl AldersonSidecar {
         };
         let tier = if ctx.is_al {
             "allowlisted"
-        } else if is_benign_sql_prose {
+        } else if is_benign_sql_prose || ctx.is_readonly_auto {
             "allow"
         } else if syntax_hit || neural_auto_block {
             "auto_block"
@@ -1765,8 +2136,9 @@ impl AldersonSidecar {
             let tenant = reg.get_or_create(&req.tenant_id);
             let out_ev = if let Some(slot) = tenant.actors.get_mut(&req.entity_id) {
                 if !is_benign_sql_prose {
-                    slot.set_state_f32(&st_next[..state_elems]);
+                    slot.set_state_f32(&req.entity_id, &st_next[..state_elems]);
                     slot.last_ent_score = eff_ent_score;
+                    slot.last_esc = esc_t;
                     if is_borderline {
                         slot.high_hits = slot.high_hits.saturating_add(1);
                     }
@@ -1797,11 +2169,17 @@ impl AldersonSidecar {
                 Vec::new()
             };
             if !is_benign_sql_prose {
+                tenant
+                    .actors
+                    .set_pinned(&req.entity_id, ctx.pin_pre || is_borderline || syntax_hit);
                 let t_fp16: Vec<f16> = st_next[state_elems..state_elems * 2]
                     .iter()
                     .map(|&v| f16::from_f32(v))
                     .collect();
-                tenant.set_target_state(&target_id, t_fp16);
+                tenant.set_target_state(&target_id, now_ts, t_fp16);
+                tenant
+                    .targets
+                    .set_pinned(&target_id, ctx.pin_pre || is_borderline || syntax_hit);
             }
             out_ev
         };
@@ -2236,72 +2614,120 @@ impl AldersonSidecar {
                         || p.target_id.starts_with("host:")
                         || p.target_id.starts_with("res:");
 
-                    let (event_score, actor_ent_score, target_ent_score, active_stages, dt_sec, is_al, thr_off, prior_hi, prev_ent_s, err_1m, actor_next_st, target_next_st) =
-                        if let Some(ref ctx) = prepared[wi] {
-                            let (ref ev_o, ref ent_o, ref stg_o, ref st_o) =
-                                step_out.as_ref().expect("step_out present");
-                            let a_row = actor_slot_idx[wi].expect("actor row");
-                            let ev_sc = ev_o[a_row];
-                            let a_ent = ent_o[a_row];
-                            let (t_ent, t_next) = if let Some(t_row) = target_slot_idx[wi] {
-                                (
-                                    ent_o[t_row],
-                                    Some(&st_o[t_row * state_elems..(t_row + 1) * state_elems]),
-                                )
-                            } else {
-                                (-4.0, None)
-                            };
-                            let mut stgs: Vec<(String, f32)> = (0..NUM_STAGES)
-                                .filter_map(|si| {
-                                    let lv = stg_o[a_row * NUM_STAGES + si];
-                                    let pr = 1.0 / (1.0 + (-lv.clamp(-20.0, 20.0)).exp());
-                                    if pr >= 0.45 {
-                                        Some((STAGE_NAMES[si].to_string(), (pr * 1000.0).round() / 1000.0))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            stgs.sort_by(|a, b| {
-                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                            stgs.truncate(4);
+                    let (
+                        raw_ev_sc,
+                        actor_ent_score,
+                        target_ent_score,
+                        active_stages,
+                        dt_sec,
+                        is_al,
+                        thr_off,
+                        prior_hi,
+                        prev_ent_s,
+                        prev_esc,
+                        err_1m,
+                        is_clean_auto,
+                        is_readonly_auto,
+                        chain_boost,
+                        pin_pre,
+                        actor_next_st,
+                        target_next_st,
+                    ) = if let Some(ref ctx) = prepared[wi] {
+                        let (ref ev_o, ref ent_o, ref stg_o, ref st_o) =
+                            step_out.as_ref().expect("step_out present");
+                        let a_row = actor_slot_idx[wi].expect("actor row");
+                        let ev_sc = ev_o[a_row];
+                        let a_ent = ent_o[a_row];
+                        let (t_ent, t_next) = if let Some(t_row) = target_slot_idx[wi] {
                             (
-                                ev_sc,
-                                a_ent,
-                                t_ent,
-                                stgs,
-                                ctx.dt_sec,
-                                ctx.is_al,
-                                ctx.thr_off,
-                                ctx.prior_hi,
-                                ctx.prev_ent_s,
-                                ctx.err_1m,
-                                Some(&st_o[a_row * state_elems..(a_row + 1) * state_elems]),
-                                t_next,
+                                ent_o[t_row],
+                                Some(&st_o[t_row * state_elems..(t_row + 1) * state_elems]),
                             )
                         } else {
-                            let (al, off) = fast_exit_info[wi].unwrap_or((false, 0.0));
-                            (
-                                base_score,
-                                base_score,
-                                -4.0,
-                                Vec::new(),
-                                0.0,
-                                al,
-                                off,
-                                0,
-                                -3.0,
-                                0,
-                                None,
-                                None,
-                            )
+                            (-4.0, None)
                         };
+                        let mut stgs: Vec<(String, f32)> = (0..NUM_STAGES)
+                            .filter_map(|si| {
+                                let lv = stg_o[a_row * NUM_STAGES + si];
+                                let pr = 1.0 / (1.0 + (-lv.clamp(-20.0, 20.0)).exp());
+                                if pr >= 0.45 {
+                                    Some((STAGE_NAMES[si].to_string(), (pr * 1000.0).round() / 1000.0))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        stgs.sort_by(|a, b| {
+                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        stgs.truncate(4);
+                        (
+                            ev_sc,
+                            a_ent,
+                            t_ent,
+                            stgs,
+                            ctx.dt_sec,
+                            ctx.is_al,
+                            ctx.thr_off,
+                            ctx.prior_hi,
+                            ctx.prev_ent_s,
+                            ctx.prev_esc,
+                            ctx.err_1m,
+                            ctx.is_clean_auto,
+                            ctx.is_readonly_auto,
+                            ctx.chain_boost,
+                            ctx.pin_pre,
+                            Some(&st_o[a_row * state_elems..(a_row + 1) * state_elems]),
+                            t_next,
+                        )
+                    } else {
+                        let (al, off) = fast_exit_info[wi].unwrap_or((false, 0.0));
+                        (
+                            base_score,
+                            base_score,
+                            -4.0,
+                            Vec::new(),
+                            0.0,
+                            al,
+                            off,
+                            0,
+                            -3.0,
+                            0.0,
+                            0,
+                            false,
+                            false,
+                            0.0,
+                            false,
+                            None,
+                            None,
+                        )
+                    };
 
-                    let eff_ent_score = if is_specific && event_score >= 0.0 {
+                    let raw_eff_ent = if is_specific && raw_ev_sc >= 0.0 {
                         actor_ent_score.max(target_ent_score)
                     } else {
                         actor_ent_score
+                    };
+                    let esc_t = (raw_eff_ent - raw_ev_sc).max(0.0);
+                    let dec_esc = if dt_sec > 0.0 {
+                        prev_esc * (-(std::f32::consts::LN_2 / 10.0) * dt_sec.min(600.0)).exp()
+                    } else {
+                        0.0
+                    };
+                    let delta_esc = (esc_t - dec_esc).max(0.0);
+                    let event_score = if is_readonly_auto {
+                        raw_ev_sc.min(-2.5)
+                    } else if is_clean_auto {
+                        raw_ev_sc.min(raw_eff_ent)
+                    } else {
+                        raw_ev_sc + 0.5 * chain_boost
+                    };
+                    let eff_ent_score = if is_readonly_auto {
+                        raw_eff_ent.min(-2.5)
+                    } else if is_clean_auto {
+                        (raw_ev_sc + delta_esc).min(raw_eff_ent)
+                    } else {
+                        raw_eff_ent + chain_boost
                     };
                     let is_cloud_audit_tamper = p.surface == "cloud_iam"
                         && !p.canon.contains("status=Failure")
@@ -2325,7 +2751,7 @@ impl AldersonSidecar {
                     };
                     let tier = if is_al {
                         "allowlisted"
-                    } else if is_benign_sql_prose {
+                    } else if is_benign_sql_prose || is_readonly_auto {
                         "allow"
                     } else if neural_auto_block {
                         "auto_block"
@@ -2354,9 +2780,10 @@ impl AldersonSidecar {
                         let tenant = reg.get_or_create(&req.tenant_id);
                         let out_ev = if let Some(slot) = tenant.actors.get_mut(&req.entity_id) {
                             if let Some(st_vec) = actor_next_st {
-                                slot.set_state_f32(st_vec);
+                                slot.set_state_f32(&req.entity_id, st_vec);
                             }
                             slot.last_ent_score = eff_ent_score;
+                            slot.last_esc = esc_t;
                             if is_borderline || neural_auto_block {
                                 slot.high_hits = slot.high_hits.saturating_add(1);
                             }
@@ -2395,9 +2822,15 @@ impl AldersonSidecar {
                         } else {
                             Vec::new()
                         };
+                        tenant
+                            .actors
+                            .set_pinned(&req.entity_id, pin_pre || is_borderline || neural_auto_block);
                         if let Some(t_vec) = target_next_st {
                             let t_fp16: Vec<f16> = t_vec.iter().map(|&v| f16::from_f32(v)).collect();
-                            tenant.set_target_state(&p.target_id, t_fp16);
+                            tenant.set_target_state(&p.target_id, p.now_ts, t_fp16);
+                            tenant
+                                .targets
+                                .set_pinned(&p.target_id, pin_pre || is_borderline || neural_auto_block);
                         }
                         out_ev
                     } else {
@@ -2475,13 +2908,43 @@ impl AldersonSidecar {
     }
 
     pub fn health_json(&self) -> serde_json::Value {
-        let (active_tenants, active_entities, active_targets) = {
-            let reg = lock_unpoisoned(&self.tenants);
-            let active_entities: usize = reg.map.values().map(|t| t.actors.len()).sum();
-            let active_targets: usize = reg.map.values().map(|t| t.targets.len()).sum();
-            (reg.map.len(), active_entities, active_targets)
+        let (
+            active_tenants,
+            active_entities,
+            active_targets,
+            stale_entities,
+            z_recoveries,
+            sketch_bytes,
+            last_seal_hex,
+        ) = {
+            let mut reg = lock_unpoisoned(&self.tenants);
+            let mut active_entities = 0usize;
+            let mut active_targets = 0usize;
+            let mut stale_entities = 0usize;
+            let mut z_recoveries = 0u64;
+            let mut sketch_bytes = 0usize;
+            let mut last_seal = [0u8; 32];
+            for t in reg.map.values_mut() {
+                active_entities += t.actors.len();
+                active_targets += t.targets.len();
+                stale_entities += t.actors.stale_len() + t.targets.stale_len();
+                z_recoveries += t.actors.z_recoveries + t.targets.z_recoveries;
+                sketch_bytes += t.op_transitions.byte_len();
+                last_seal = t.seal_epoch();
+            }
+            (
+                reg.map.len(),
+                active_entities,
+                active_targets,
+                stale_entities,
+                z_recoveries,
+                sketch_bytes,
+                hex::encode(&last_seal[..8]),
+            )
         };
-        let ram_kb = ((active_entities + active_targets) * self.manifest.state_bytes_fp16) as f64 / 1024.0;
+        let ram_kb = ((active_entities + active_targets + stale_entities) * self.manifest.state_bytes_fp16
+            + sketch_bytes) as f64
+            / 1024.0;
         let lats: Vec<f64> = lock_unpoisoned(&self.latencies_ms).iter().copied().collect();
         let (p50, p99) = percentiles(&lats);
         let dispatcher = lock_unpoisoned(&self.hooks).clone();
@@ -2499,6 +2962,9 @@ impl AldersonSidecar {
             "active_tenants": active_tenants,
             "active_entities": active_entities,
             "active_targets": active_targets,
+            "stale_z_entities": stale_entities,
+            "z_recoveries": z_recoveries,
+            "epoch_seal_prefix": last_seal_hex,
             "entity_state_ram_kb": (ram_kb * 10.0).round() / 10.0,
             "total_events_scored": self.total_events.load(std::sync::atomic::Ordering::Relaxed),
             "auto_blocks": self.auto_blocks.load(std::sync::atomic::Ordering::Relaxed),
@@ -3515,5 +3981,45 @@ mod tests {
             crate::envoy_grpc::extract_xff_actor("1.1.1.1, 203.0.113.5", true).as_deref(),
             Some("1.1.1.1")
         );
+    }
+
+    #[test]
+    fn z_axis_risk_pinned_stale_ring_and_x_axis_sketch() {
+        let mut lru = BoundedLru::new(2);
+        lru.insert("attacker".to_string(), 99u32);
+        lru.set_pinned("attacker", true);
+        lru.insert("benign_0".to_string(), 1u32);
+
+        for i in 0..200 {
+            lru.insert(format!("flood_{}", i), 2u32);
+        }
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.stale_len(), 2);
+
+        let (val, restored_z) = lru.get_or_restore_with_cap("attacker".to_string(), 2, || 0u32);
+        assert!(restored_z);
+        assert_eq!(*val, 99);
+        assert_eq!(lru.z_recoveries, 1);
+
+        let mut sk = RaritySketch::new(1024);
+        let f18_0 = sk.observe_op_x1("s3:GetObject");
+        for _ in 0..50 {
+            let _ = sk.observe_op_x1("s3:GetObject");
+            let _ = sk.observe("s3:ListBuckets", "s3:GetObject");
+        }
+        let f18_1 = sk.observe_op_x1("s3:GetObject");
+        let r_same_svc = sk.observe("s3:ListBuckets", "s3:HeadObject");
+        let r_cross_svc = sk.observe("iam:ListUsers", "sts:AssumeRole");
+        assert!(f18_1 > f18_0);
+        assert!(r_cross_svc > r_same_svc);
+
+        let mut ts1 = TenantStore::new();
+        ts1.touch_actor("e0", 8, 1.0, 4).set_state_f32("e0", &[1.0; 8]);
+        let seal1 = ts1.seal_epoch();
+
+        let mut ts2 = TenantStore::new();
+        ts2.touch_actor("e0", 8, 1.0, 4).set_state_f32("e0", &[1.001; 8]);
+        let seal2 = ts2.seal_epoch();
+        assert_ne!(seal1, seal2);
     }
 }
